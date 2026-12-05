@@ -175,6 +175,9 @@ ADR-0030.
   完全一致 filter と identity filter (`agent_family` / `client_id` / `pc_id` / `session_id`) を
   付けた検索が `malformed JSON` で失敗して 0 件になっていた。壊れた行は filter に一致しない行として
   扱い、正常な行は返す (#339)
+- local index を開くたびの FTS 再構築が、`payload_json` の壊れた行 1 つで `malformed JSON` により
+  失敗し、索引全体が `disabled` になって次回起動でも回復しなかった。壊れた行だけを再構築から
+  飛ばし、索引は使えるままにする (Closes #345)
 - `_build_parser` を分割した commit (`18bd309`) 自体には `drain` サブコマンドの
   `set_defaults(func=_cmd_drain)` は存在していたが、その後の未コミット作業ツリー上で
   誤って削除され、`kioku-mesh drain` 実行時に AttributeError で落ちる状態になって
