@@ -352,6 +352,58 @@ def test_install_codex_cli_rejects_unparseable_toml(tmp_path: Path) -> None:
         install_codex_cli(plan, config_path=target)
 
 
+_CODEX_FORCE_UNSUPPORTED_LAYOUTS = {
+    'quoted_header': ('[mcp_servers."kioku_mesh"]\ncommand = "/old"\n\n[other]\nk = "v"\n'),
+    'inline_table': ('[mcp_servers]\nkioku_mesh = { command = "/old" }\n\n[other]\nk = "v"\n'),
+    'split_env_table': (
+        '[mcp_servers.kioku_mesh]\ncommand = "/old"\n\n[other]\nk = "v"\n\n[mcp_servers.kioku_mesh.env]\nOLD = "1"\n'
+    ),
+    'multiline_array': (
+        '[mcp_servers.kioku_mesh]\ncommand = "/old"\nargs = [\n  "a",\n[1, 2],\n  "b",\n]\n\n[other]\nk = "v"\n'
+    ),
+}
+
+
+@pytest.mark.parametrize('layout', sorted(_CODEX_FORCE_UNSUPPORTED_LAYOUTS))
+def test_install_codex_cli_force_never_writes_invalid_toml(tmp_path: Path, layout: str) -> None:
+    """--force must re-parse its result and leave the file alone when the edit would corrupt it (#346)."""
+    original = _CODEX_FORCE_UNSUPPORTED_LAYOUTS[layout]
+    tomllib.loads(original)  # the fixture itself is valid TOML
+    plan = InstallPlan(client=MCPClient.CODEX_CLI, name='kioku_mesh', command='/new/x', env={'NEW': '1'})
+    target = tmp_path / 'config.toml'
+    target.write_text(original)
+
+    try:
+        install_codex_cli(plan, force=True, config_path=target)
+    except RuntimeError as e:
+        assert 'refusing to write' in str(e)
+        # Fail closed: the original bytes are untouched and no backup is left behind.
+        assert target.read_text() == original
+        assert list(tmp_path.iterdir()) == [target]
+    # Whatever happened, the file on disk is parseable TOML.
+    tomllib.loads(target.read_text())
+
+
+def test_install_codex_cli_force_result_matches_intended_entry_and_keeps_backup(tmp_path: Path) -> None:
+    plan = InstallPlan(client=MCPClient.CODEX_CLI, name='kioku_mesh', command='/new/x', env={'NEW': '1'})
+    target = tmp_path / 'config.toml'
+    original = (
+        'model = "gpt-5"\n\n[mcp_servers.kioku_mesh]\ncommand = "/old"\n\n'
+        '[mcp_servers.kioku_mesh.env]\nOLD = "1"\n\n[mcp_servers.codegraph]\ncommand = "codegraph"\n'
+    )
+    target.write_text(original)
+
+    install_codex_cli(plan, force=True, config_path=target)
+
+    data = tomllib.loads(target.read_text())
+    assert data['mcp_servers']['kioku_mesh'] == {'command': '/new/x', 'env': {'NEW': '1'}}
+    assert data['mcp_servers']['codegraph'] == {'command': 'codegraph'}
+    backups = [p for p in tmp_path.iterdir() if p.name.startswith('config.toml.bak-')]
+    assert len(backups) == 1
+    assert backups[0].read_text() == original
+    assert [p for p in tmp_path.iterdir() if p not in backups] == [target]  # no stray temp file
+
+
 # -- _replace_codex_block direct tests -----------------------------------------
 
 
