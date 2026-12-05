@@ -171,6 +171,8 @@ ADR-0030.
 
 ### Fixed
 
+- `kioku-mesh delete --since` に ISO8601 でない値 (`12h`, `1d` 等) を渡すと、文字列比較で全件が
+  削除対象になっていた。`--until` と同様に ISO8601 を検証し、不正な値は exit 2 で終了して何も削除しない (#347)。
 - local index に `payload_json` が壊れた行が 1 つでもあると、`references` / `source_files` の
   完全一致 filter と identity filter (`agent_family` / `client_id` / `pc_id` / `session_id`) を
   付けた検索が `malformed JSON` で失敗して 0 件になっていた。壊れた行は filter に一致しない行として
@@ -178,6 +180,11 @@ ADR-0030.
 - local index を開くたびの FTS 再構築が、`payload_json` の壊れた行 1 つで `malformed JSON` により
   失敗し、索引全体が `disabled` になって次回起動でも回復しなかった。壊れた行だけを再構築から
   飛ばし、索引は使えるままにする (Closes #345)
+- `mcp install --client codex-cli --force` が、既存ブロックを quoted header・inline table・分割された
+  env テーブル・複数行配列のいずれかで書いていると見落として不正な TOML を書いていた。書く前に
+  結果を再パースして意図した内容と一致しなければ何も書かずに失敗し、`--force` で書く場合は
+  `config.toml.bak-<時刻>` にバックアップを取る。置き換えは一時ファイル経由で、symlink の config は
+  リンクを保ったまま参照先を更新する (#346)
 - `_build_parser` を分割した commit (`18bd309`) 自体には `drain` サブコマンドの
   `set_defaults(func=_cmd_drain)` は存在していたが、その後の未コミット作業ツリー上で
   誤って削除され、`kioku-mesh drain` 実行時に AttributeError で落ちる状態になって
