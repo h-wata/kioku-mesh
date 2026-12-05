@@ -2,14 +2,14 @@
 
 ## Supported versions
 
-kioku-mesh is in `0.x`. Only the most recent **minor** release receives security
-fixes; older minors are EOL the moment a new minor ships. Patch releases on the
-current minor are issued as needed.
+Only the most recent **minor** release receives security fixes; older minors
+are EOL the moment a new minor ships. Patch releases on the current minor are
+issued as needed.
 
 | Version | Supported |
 |---------|-----------|
-| 0.4.x   | ✅        |
-| < 0.4   | ❌        |
+| 1.2.x   | ✅        |
+| < 1.2   | ❌        |
 
 ## Reporting a vulnerability
 
