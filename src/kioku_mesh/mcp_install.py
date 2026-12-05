@@ -420,19 +420,22 @@ def install_codex_cli(
                 f'refusing to write {target}: the edited content does not match the intended '
                 f'mcp_servers.{plan.name} entry; unsupported layout for --force (edit the config by hand).'
             )
-        backup = _new_backup_path(target)
-        shutil.copy2(target, backup)
+        if force:
+            backup = _new_backup_path(target)
+            shutil.copy2(target, backup)
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
         new_text = block + '\n'
 
     # Write to a sibling temp file and rename so a crash never leaves a half-written config.
-    tmp = target.with_name(f'.{target.name}.tmp-{os.getpid()}')
+    # A symlinked config keeps its link: replace the referent, not the link.
+    write_target = _resolve_config_target(target)
+    tmp = write_target.with_name(f'.{write_target.name}.tmp-{os.getpid()}')
     try:
         tmp.write_text(new_text, encoding='utf-8')
-        if target.exists():
-            shutil.copymode(target, tmp)
-        os.replace(tmp, target)
+        if write_target.exists():
+            shutil.copymode(write_target, tmp)
+        os.replace(tmp, write_target)
     finally:
         tmp.unlink(missing_ok=True)
     return f'wrote mcp_servers.{plan.name} to {target}'

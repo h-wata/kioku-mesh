@@ -404,6 +404,36 @@ def test_install_codex_cli_force_result_matches_intended_entry_and_keeps_backup(
     assert [p for p in tmp_path.iterdir() if p not in backups] == [target]  # no stray temp file
 
 
+def test_install_codex_cli_without_force_creates_no_backup(tmp_path: Path) -> None:
+    plan = InstallPlan(client=MCPClient.CODEX_CLI, name='kioku_mesh', command='/new/x', env={})
+    target = tmp_path / 'config.toml'
+    target.write_text('[mcp_servers.other]\ncommand = "o"\n')
+
+    install_codex_cli(plan, config_path=target)
+
+    assert tomllib.loads(target.read_text())['mcp_servers']['kioku_mesh']['command'] == '/new/x'
+    assert [p for p in tmp_path.iterdir() if '.bak-' in p.name] == []
+
+
+@pytest.mark.parametrize('force', [False, True])
+def test_install_codex_cli_keeps_symlinked_config(tmp_path: Path, force: bool) -> None:
+    plan = InstallPlan(client=MCPClient.CODEX_CLI, name='kioku_mesh', command='/new/x', env={'NEW': '1'})
+    real_dir = tmp_path / 'real'
+    real_dir.mkdir()
+    actual = real_dir / 'actual.toml'
+    actual.write_text('[mcp_servers.kioku_mesh]\ncommand = "/old"\n' if force else 'model = "gpt-5"\n')
+    link = tmp_path / 'config.toml'
+    link.symlink_to(actual)
+
+    install_codex_cli(plan, force=force, config_path=link)
+
+    assert link.is_symlink()
+    assert link.resolve() == actual.resolve()
+    assert tomllib.loads(actual.read_text())['mcp_servers']['kioku_mesh']['command'] == '/new/x'
+    leftovers = {p.name for p in tmp_path.iterdir()} | {p.name for p in real_dir.iterdir()}
+    assert not [n for n in leftovers if n.endswith('.tmp') or '.tmp-' in n]
+
+
 # -- _replace_codex_block direct tests -----------------------------------------
 
 
