@@ -165,6 +165,8 @@ def _count_delete_targets(args: argparse.Namespace, *, batch_size: int) -> tuple
     (no :data:`MAX_SEARCH` abort). Used by ``--dry-run`` and to size the
     interactive confirmation prompt.
     """
+    if args.since and _parse_iso_or_none(args.since) is None:
+        return 0, '--since must be in ISO8601 format.'
     if args.until and _parse_iso_or_none(args.until or '') is None:
         return 0, '--until must be in ISO8601 format.'
     total = 0

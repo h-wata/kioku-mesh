@@ -675,6 +675,33 @@ def test_cli_bulk_delete_executes_with_until_filter(
     assert new_obs.observation_id in visible
 
 
+@pytest.mark.parametrize('bad_since', ['12h', '1d', 'abc', 'garbage'])
+@pytest.mark.parametrize('extra', [['--dry-run'], ['--yes']])
+def test_cli_bulk_delete_rejects_non_iso_since(
+    single_zenohd: Any,  # noqa: ARG001
+    capsys: pytest.CaptureFixture,
+    bad_since: str,
+    extra: list[str],
+) -> None:
+    """A non-ISO8601 ``--since`` must exit 2 and tombstone nothing (#347)."""
+    target = Observation(content='bulk-bad-since', project='bulk-bad-since')
+    store.put_observation(target)
+    wait_until(
+        lambda: target.observation_id
+        in {r.observation_id for r in store.search_observations(project='bulk-bad-since')},
+        f'{target.observation_id} to appear in search',
+    )
+
+    rc = cli_main(['delete', '--project', 'bulk-bad-since', '--since', bad_since, *extra])
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert '--since must be in ISO8601 format.' in captured.err
+    assert 'deleted' not in captured.out
+
+    visible = {obs.observation_id for obs in store.search_observations(project='bulk-bad-since')}
+    assert target.observation_id in visible
+
+
 def test_cli_bulk_delete_requires_selector(capsys: pytest.CaptureFixture) -> None:
     """Bulk mode without id or narrowing selector is rejected."""
     rc = cli_main(['delete'])

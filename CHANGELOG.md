@@ -171,6 +171,8 @@ ADR-0030.
 
 ### Fixed
 
+- `kioku-mesh delete --since` に ISO8601 でない値 (`12h`, `1d` 等) を渡すと、文字列比較で全件が
+  削除対象になっていた。`--until` と同様に ISO8601 を検証し、不正な値は exit 2 で終了して何も削除しない (#347)。
 - local index に `payload_json` が壊れた行が 1 つでもあると、`references` / `source_files` の
   完全一致 filter と identity filter (`agent_family` / `client_id` / `pc_id` / `session_id`) を
   付けた検索が `malformed JSON` で失敗して 0 件になっていた。壊れた行は filter に一致しない行として
