@@ -3745,6 +3745,37 @@ def test_search_skips_malformed_payload_instead_of_crashing(tmp_path: Path) -> N
         idx.close()
 
 
+def test_reopen_with_malformed_payload_does_not_disable_index(tmp_path: Path) -> None:
+    """Issue #345: one corrupt payload_json row must not disable the whole index on reopen.
+
+    ``_ensure_schema`` rebuilds ``obs_fts`` on every open; its json_extract /
+    json_each must skip a corrupt row instead of raising "malformed JSON",
+    which ``connect`` would turn into ``disabled=True`` for every later open.
+    """
+    db_path = str(tmp_path / 'reopen_malformed.db')
+    idx = LocalIndex.connect(db_path)
+    healthy = _mk_obs('healthy needle row', project='corrupt')
+    broken = _mk_obs('broken needle row', project='corrupt')
+    try:
+        for obs in (healthy, broken):
+            idx.upsert(obs)
+        idx._conn.execute(  # noqa: SLF001
+            'UPDATE obs_index SET payload_json = ? WHERE observation_id = ?',
+            ('not json', broken.observation_id),
+        )
+        idx._conn.commit()  # noqa: SLF001
+    finally:
+        idx.close()
+
+    reopened = LocalIndex.connect(db_path)
+    try:
+        assert reopened.disabled is False
+        hits = reopened.search(project='corrupt', query='needle')
+        assert {h.observation_id for h in hits} == {healthy.observation_id}
+    finally:
+        reopened.close()
+
+
 def test_search_reference_prefix_filter(tmp_path: Path) -> None:
     """Issue #336: prefix match on references; ``%`` / ``_`` are literal, composes with exact."""
     idx = LocalIndex.connect(str(tmp_path / 'ref_prefix.db'))

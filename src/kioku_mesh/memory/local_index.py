@@ -830,7 +830,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> str:
 
         rows_with_supersedes = conn.execute(
             'SELECT observation_id, payload_json FROM obs_index '
-            "WHERE json_extract(payload_json, '$.supersedes') IS NOT NULL"
+            f"WHERE json_extract({_SAFE_PAYLOAD_SQL}, '$.supersedes') IS NOT NULL"
         ).fetchall()
         for superseder_id, payload_json_str in rows_with_supersedes:
             try:
@@ -853,8 +853,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> str:
     if 'expires_at' not in cols:
         conn.execute('ALTER TABLE obs_index ADD COLUMN expires_at TEXT')
         conn.execute(
-            "UPDATE obs_index SET expires_at = json_extract(payload_json, '$.expires_at') "
-            "WHERE json_extract(payload_json, '$.expires_at') IS NOT NULL"
+            f"UPDATE obs_index SET expires_at = json_extract({_SAFE_PAYLOAD_SQL}, '$.expires_at') "
+            f"WHERE json_extract({_SAFE_PAYLOAD_SQL}, '$.expires_at') IS NOT NULL"
         )
     # ADR-0021: FTS5 virtual table for full-text search (content/subject/summary/tags/project).
     fts_cap = _detect_fts_cap(conn)
@@ -893,6 +893,8 @@ def _rebuild_fts_from_obs_index(conn: sqlite3.Connection) -> None:
     Python's ``' '.join(obs.tags)``. This relies on the current SQLite
     implementation; verify when upgrading SQLite major versions.
     """
+    # Rows whose payload_json is corrupt are skipped (Issue #345): one bad row
+    # must not make the rebuild raise and disable the whole index on every open.
     conn.execute('DELETE FROM obs_fts')
     conn.execute(
         'INSERT INTO obs_fts(observation_id, content, subject, summary, tags, project) '
@@ -900,7 +902,7 @@ def _rebuild_fts_from_obs_index(conn: sqlite3.Connection) -> None:
         "COALESCE(subject, ''), COALESCE(summary, ''), "
         "COALESCE((SELECT group_concat(value, ' ') FROM json_each(obs_index.payload_json, '$.tags')), ''), "
         "COALESCE(project, '') "
-        'FROM obs_index WHERE deleted_at IS NULL AND shadowed_at IS NULL'
+        'FROM obs_index WHERE deleted_at IS NULL AND shadowed_at IS NULL AND json_valid(payload_json)'
     )
 
 

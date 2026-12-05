@@ -177,6 +177,9 @@ ADR-0030.
   完全一致 filter と identity filter (`agent_family` / `client_id` / `pc_id` / `session_id`) を
   付けた検索が `malformed JSON` で失敗して 0 件になっていた。壊れた行は filter に一致しない行として
   扱い、正常な行は返す (#339)
+- local index を開くたびの FTS 再構築が、`payload_json` の壊れた行 1 つで `malformed JSON` により
+  失敗し、索引全体が `disabled` になって次回起動でも回復しなかった。壊れた行だけを再構築から
+  飛ばし、索引は使えるままにする (Closes #345)
 - `mcp install --client codex-cli --force` が、既存ブロックを quoted header・inline table・分割された
   env テーブル・複数行配列のいずれかで書いていると見落として不正な TOML を書いていた。書く前に
   結果を再パースして意図した内容と一致しなければ何も書かずに失敗し、`--force` で書く場合は
