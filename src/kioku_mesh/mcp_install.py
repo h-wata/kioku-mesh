@@ -403,11 +403,41 @@ def install_codex_cli(
         if already and not force:
             return f'error: mcp_servers.{plan.name} already exists in {target}. Use --force to overwrite.'
         new_text = _replace_codex_block(existing_text, plan.name, block)
+        # Fail closed: the line-oriented edit misses valid layouts (quoted
+        # header, inline table, split env table, ``[`` inside a multi-line
+        # array), so re-parse and require exactly the intended document.
+        expected = copy.deepcopy(data)
+        expected.setdefault('mcp_servers', {})[plan.name] = {'command': plan.command, 'env': dict(plan.env)}
+        try:
+            actual = tomllib.loads(new_text)
+        except tomllib.TOMLDecodeError as e:
+            raise RuntimeError(
+                f'refusing to write {target}: the edited content is not valid TOML ({e}); '
+                'unsupported layout for --force (edit the config by hand).'
+            ) from e
+        if actual != expected:
+            raise RuntimeError(
+                f'refusing to write {target}: the edited content does not match the intended '
+                f'mcp_servers.{plan.name} entry; unsupported layout for --force (edit the config by hand).'
+            )
+        if force:
+            backup = _new_backup_path(target)
+            shutil.copy2(target, backup)
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
         new_text = block + '\n'
 
-    target.write_text(new_text, encoding='utf-8')
+    # Write to a sibling temp file and rename so a crash never leaves a half-written config.
+    # A symlinked config keeps its link: replace the referent, not the link.
+    write_target = _resolve_config_target(target)
+    tmp = write_target.with_name(f'.{write_target.name}.tmp-{os.getpid()}')
+    try:
+        tmp.write_text(new_text, encoding='utf-8')
+        if write_target.exists():
+            shutil.copymode(write_target, tmp)
+        os.replace(tmp, write_target)
+    finally:
+        tmp.unlink(missing_ok=True)
     return f'wrote mcp_servers.{plan.name} to {target}'
 
 
