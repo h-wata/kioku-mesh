@@ -4617,3 +4617,73 @@ def test_deeply_nested_obs_is_skipped_not_fatal(tmp_path: Path) -> None:
         _assert_consistent(idx, {good.observation_id, good2.observation_id})
     finally:
         idx.close()
+
+
+# --- Issue #348: search path (A-B13 / A-B14 / A-B15 / A-B18 / A-B19) ---
+
+
+def test_short_term_does_not_match_payload_metadata(tmp_path: Path) -> None:
+    """A-B13: a < 3 char term only matches searchable columns, not keys / client_id."""
+    idx = LocalIndex.connect(str(tmp_path / 'b13.db'))
+    try:
+        obs = _mk_obs('nothing relevant here')
+        obs.client_id = 'hwatahome-jazzy'
+        idx.upsert(obs)
+        for term in ('id', 'pc', 'zz'):
+            assert idx.search(query=term) == [], term
+        assert len(idx.search(query='no')) == 1  # body hit still works
+    finally:
+        idx.close()
+
+
+def test_short_non_ascii_term_matches_case_insensitively_without_fts(tmp_path: Path) -> None:
+    """A-B14: LIKE path folds non-ASCII case on both sides."""
+    idx = LocalIndex.connect(str(tmp_path / 'b14.db'))
+    try:
+        idx._fts_cap = 'like'
+        idx.upsert(_mk_obs('Ünï ÄÖ text'))
+        assert len(idx.search(query='Ä')) == 1
+        assert len(idx.search(query='ä')) == 1
+    finally:
+        idx.close()
+
+
+def test_cursor_with_fts_term_stays_on_fts_path(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """A-B15: cursor + FTS term must not raise ambiguous column and fall back."""
+    idx = LocalIndex.connect(str(tmp_path / 'b15.db'))
+    try:
+        idx.upsert(_mk_obs('hello world'))
+        with caplog.at_level('DEBUG'):
+            res = idx.search(query='hello', until_iso='9999', cursor_observation_id='zzzz')
+        assert len(res) == 1
+        assert 'ambiguous' not in caplog.text
+        assert 'falling back to LIKE' not in caplog.text
+    finally:
+        idx.close()
+
+
+def test_include_deleted_finds_deleted_row_by_fts_term(tmp_path: Path) -> None:
+    """A-B18: a >= 3 char term must hit tombstoned rows when include_deleted=True."""
+    idx = LocalIndex.connect(str(tmp_path / 'b18.db'))
+    try:
+        obs = _mk_obs('hello world')
+        idx.upsert(obs)
+        idx.mark_deleted(obs.observation_id, '2026-01-01T00:00:00Z')
+        assert idx.search(query='hello') == []
+        assert len(idx.search(query='hello', include_deleted=True)) == 1
+        assert len(idx.search(query='he', include_deleted=True)) == 1
+    finally:
+        idx.close()
+
+
+@pytest.mark.parametrize('limit', [0, -1])
+def test_non_positive_limit_is_consistent_across_modes(tmp_path: Path, limit: int) -> None:
+    """A-B19: and / or / and_or treat limit <= 0 the same way."""
+    idx = LocalIndex.connect(str(tmp_path / 'b19.db'))
+    try:
+        idx.upsert(_mk_obs('hello world'))
+        idx.upsert(_mk_obs('hello again'))
+        counts = {m: len(idx.search(query='hello', limit=limit, search_mode=m)) for m in ('and', 'or', 'and_or')}
+        assert len(set(counts.values())) == 1, counts
+    finally:
+        idx.close()

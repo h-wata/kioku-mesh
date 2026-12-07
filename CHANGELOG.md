@@ -18,6 +18,7 @@ ADR-0030.
 
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
+- local index: 検索経路を 5 点直した (A-B13/B14/B15/B18/B19, #348)。3 文字未満の語は `payload_json` 全体ではなく content / subject / summary / tags / project だけに当てる。LIKE 経路の大文字小文字は `casefold` で揃え、非 ASCII の短い語も当たる。cursor と FTS 語の併用で `ambiguous column name` になり LIKE に落ちていた問題を直した。`include_deleted=True` で 3 文字以上の語が削除済みにも当たる。`limit<=0` は全モードで 1 として扱う。
 - pending queue の drain で、put が retryable 以外の例外を投げると、送れていない行を malformed と
   みなして削除していた。deserialize できない行だけを削除し、put 側の例外では行を残して次回の drain で
   再送する (A-B09, Refs #349)
