@@ -394,6 +394,137 @@ def test_malformed_pending_row_is_dropped_before_publish(monkeypatch: pytest.Mon
     assert store.get_transport_status().pending_puts == 0
 
 
+def test_pending_drain_keeps_row_on_non_retryable_put_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A put-side exception is not a malformed row: keep it and retry on the next drain (A-B09)."""
+
+    class _BrokenThenWorkingSession:
+        def __init__(self) -> None:
+            self.broken = False
+            self.put_calls: list[str] = []
+
+        def put(self, key_expr: str, payload: str) -> None:  # noqa: ARG002
+            self.put_calls.append(key_expr)
+            if self.broken:
+                raise AttributeError('boom')
+
+        def close(self) -> None:
+            pass
+
+    dummy_index = SimpleNamespace(
+        upsert=lambda obs: None,
+        mark_deleted=lambda observation_id, deleted_at: None,
+    )
+    monkeypatch.setattr(store, 'get_index', lambda: dummy_index)
+    queued = Observation(content='queued-transient')
+    store._enqueue_pending_put('observation', queued.key_expr, queued.observation_id, queued.to_json())
+
+    session = _BrokenThenWorkingSession()
+    monkeypatch.setattr(transport, '_open_session', lambda: session)
+    store._reset_session()
+    store._reset_index()
+
+    session.broken = True
+    assert store.drain_pending_puts() == 0
+    assert pending_queue._count_pending_puts() == 1  # the only record must survive
+
+    session.broken = False
+    assert store.drain_pending_puts() == 1
+    assert session.put_calls == [queued.key_expr, queued.key_expr]
+    assert pending_queue._count_pending_puts() == 0
+
+
+def test_pending_drain_put_failed_rows_do_not_starve_later_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N1: >= limit permanently failing rows at the head must not block a good row behind them."""
+    bad_keys: set[str] = set()
+    put_calls: list[str] = []
+
+    class _Session:
+        def put(self, key_expr: str, payload: str) -> None:  # noqa: ARG002
+            put_calls.append(key_expr)
+            if key_expr in bad_keys:
+                raise AttributeError('boom')
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(store, 'get_index', lambda: SimpleNamespace(upsert=lambda obs: None))
+    ticks = {'n': 0}
+
+    def _fake_now() -> str:
+        ticks['n'] += 1
+        return f'2026-05-17T00:00:{ticks["n"]:02d}.000000Z'
+
+    monkeypatch.setattr(store, '_now_iso_utc', _fake_now)
+    bad = [Observation(content=f'bad-{i}') for i in range(pending_queue._PENDING_DRAIN_BATCH + 1)]
+    good = Observation(content='good')
+    for o in [*bad, good]:
+        store._enqueue_pending_put('observation', o.key_expr, o.observation_id, o.to_json())
+    bad_keys.update(o.key_expr for o in bad)
+    monkeypatch.setattr(transport, '_open_session', lambda: _Session())
+    store._reset_session()
+
+    sent = [store.drain_pending_puts() for _ in range(3)]
+    assert sum(sent) == 1
+    assert good.key_expr in put_calls
+    assert pending_queue._count_pending_puts() == len(bad)
+
+
+def test_pending_drain_put_failed_row_does_not_block_following_rows_same_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N3 (d1): a put-side failure is skipped, later rows in the same drain still go out."""
+    puts: list[str] = []
+    first = Observation(content='first-bad')
+    second = Observation(content='second-good')
+
+    class _Session:
+        def put(self, key_expr: str, payload: str) -> None:  # noqa: ARG002
+            puts.append(key_expr)
+            if key_expr == first.key_expr:
+                raise AttributeError('boom')
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(store, 'get_index', lambda: SimpleNamespace(upsert=lambda obs: None))
+    clock = iter(f'2026-05-17T00:00:{n:02d}.000000Z' for n in range(1, 60))
+    monkeypatch.setattr(store, '_now_iso_utc', lambda: next(clock))
+    store._enqueue_pending_put('observation', first.key_expr, first.observation_id, first.to_json())
+    store._enqueue_pending_put('observation', second.key_expr, second.observation_id, second.to_json())
+    monkeypatch.setattr(transport, '_open_session', lambda: _Session())
+    store._reset_session()
+
+    assert store.drain_pending_puts() == 1
+    assert puts == [first.key_expr, second.key_expr]
+    assert pending_queue._count_pending_puts() == 1
+
+
+def test_pending_drain_drops_row_when_only_index_update_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N2: once the mesh put succeeded, an index failure must not leave the row to be re-put forever."""
+    obs = Observation(content='indexed-badly')
+    puts: list[str] = []
+
+    class _Session:
+        def put(self, key_expr: str, payload: str) -> None:  # noqa: ARG002
+            puts.append(key_expr)
+
+        def close(self) -> None:
+            pass
+
+    def _boom(_o: Any) -> None:
+        raise TypeError('bad index row')
+
+    monkeypatch.setattr(store, 'get_index', lambda: SimpleNamespace(upsert=_boom))
+    store._enqueue_pending_put('observation', obs.key_expr, obs.observation_id, obs.to_json())
+    monkeypatch.setattr(transport, '_open_session', lambda: _Session())
+    store._reset_session()
+
+    for _ in range(3):
+        store.drain_pending_puts()
+    assert puts == [obs.key_expr]
+    assert pending_queue._count_pending_puts() == 0
+
+
 def test_pending_puts_limit_trims_oldest(monkeypatch: pytest.MonkeyPatch) -> None:
     """Queue size is capped by dropping the oldest queued rows."""
     ticks = {'n': 0}
