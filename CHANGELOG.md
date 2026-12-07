@@ -175,6 +175,7 @@ ADR-0030.
 - Tightened docker-compose defaults.
 - Hardened messaging input handling.
 - `tls install` / `tls enroll` の入力処理を整えた。
+- 設定値・環境変数・identity 入力の検証を強化した。
 
 ### Fixed
 

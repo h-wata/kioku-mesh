@@ -57,6 +57,45 @@ def test_parse_env_pairs_rejects_empty_key() -> None:
         parse_env_pairs(['=value'])
 
 
+def test_parse_env_pairs_accepts_identifier_keys() -> None:
+    assert parse_env_pairs(['FOO_BAR=1', '_X9=2', ' SPACED =3']) == {'FOO_BAR': '1', '_X9': '2', 'SPACED': '3'}
+
+
+@pytest.mark.parametrize(
+    'raw',
+    ['A.B C=1', 'A.B=1', 'A B=1', 'x\n[other]\ny=1', '1ABC=1', 'A-B=1', 'A"B=1', 'A]B=1'],
+)
+def test_parse_env_pairs_rejects_non_identifier_keys(raw: str) -> None:
+    with pytest.raises(ValueError, match='--env key'):
+        parse_env_pairs([raw])
+
+
+def test_render_codex_toml_block_quotes_non_bare_keys() -> None:
+    """A key that is not a TOML bare key is written quoted, never as a dotted key or header."""
+    plan = InstallPlan(
+        client=MCPClient.CODEX_CLI,
+        name='kioku_mesh',
+        command='/x/mesh-mem-mcp',
+        env={'A.B C': '1', 'x\n[other]\ny': '2', 'OK_KEY': '3'},
+    )
+    parsed = tomllib.loads(_render_codex_toml_block(plan))
+    assert set(parsed) == {'mcp_servers'}
+    assert parsed['mcp_servers']['kioku_mesh']['env'] == {'A.B C': '1', 'x\n[other]\ny': '2', 'OK_KEY': '3'}
+
+
+def test_cli_codex_dry_run_rejects_dotted_or_multiline_env_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(mcp_install.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    for bad in ('A.B C=1', 'x\n[other]\ny=1'):
+        rc = cli_main(['mcp', 'install', '--client', 'codex-cli', '--dry-run', '-e', bad])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert '[other]' not in captured.out
+        assert '--env key' in captured.err
+
+
 # -- build_install_plan ---------------------------------------------------------
 
 

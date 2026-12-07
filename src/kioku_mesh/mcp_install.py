@@ -302,6 +302,20 @@ def _toml_basic_string(value: str) -> str:
     return '"' + ''.join(out) + '"'
 
 
+_TOML_BARE_KEY_RE = re.compile(r'[A-Za-z0-9_-]+')
+
+
+def _toml_key(key: str) -> str:
+    """Render ``key`` as a single TOML key: bare when allowed, quoted otherwise.
+
+    A dot, space or newline in an unquoted key would turn it into a dotted key
+    or a new table header, so anything outside the bare-key charset is quoted.
+    """
+    if _TOML_BARE_KEY_RE.fullmatch(key):
+        return key
+    return _toml_basic_string(key)
+
+
 def _render_codex_toml_block(plan: InstallPlan) -> str:
     """Render the TOML block for one ``[mcp_servers.<name>]`` entry.
 
@@ -317,7 +331,7 @@ def _render_codex_toml_block(plan: InstallPlan) -> str:
         f'[mcp_servers.{plan.name}.env]',
     ]
     for key, value in plan.env.items():
-        lines.append(f'{key} = {_toml_basic_string(value)}')
+        lines.append(f'{_toml_key(key)} = {_toml_basic_string(value)}')
     return '\n'.join(lines)
 
 
@@ -1430,8 +1444,16 @@ def repair(
     raise ValueError(f'unsupported client: {client!r}')  # pragma: no cover
 
 
+_ENV_KEY_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
 def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
-    """Parse ``KEY=VALUE`` pairs from --env flags; raise on malformed input."""
+    """Parse ``KEY=VALUE`` pairs from --env flags; raise on malformed input.
+
+    ``KEY`` must be an environment variable name (``[A-Za-z_][A-Za-z0-9_]*``).
+    The key is written into client configs (a TOML key for Codex CLI), where a
+    dot, space or newline would change which key or table it lands in.
+    """
     out: dict[str, str] = {}
     for raw in pairs:
         if '=' not in raw:
@@ -1440,5 +1462,7 @@ def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
         key = key.strip()
         if not key:
             raise ValueError(f'--env key cannot be empty: {raw!r}')
+        if not _ENV_KEY_RE.fullmatch(key):
+            raise ValueError(f'--env key must match [A-Za-z_][A-Za-z0-9_]*: {key!r}')
         out[key] = value
     return out

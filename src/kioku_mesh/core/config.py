@@ -244,7 +244,13 @@ def get_backend_mode() -> str:
     if env:
         return env
     cfg = _read_yaml(_config_path())
-    return str(cfg.get('backend', 'zenoh')).strip() or 'zenoh'
+    value = cfg.get('backend')
+    if value is None:
+        return 'zenoh'
+    if not isinstance(value, str):
+        _log.warning("config.yaml: backend must be a string, got %s; using 'zenoh'", type(value).__name__)
+        return 'zenoh'
+    return value.strip() or 'zenoh'
 
 
 def write_local_config() -> Path:
@@ -276,15 +282,70 @@ class MessagingTmuxAdapterConfig:
     max_body_bytes: int = 8192  # 8 KiB — keep in sync with messaging.limits.MAX_TMUX_BODY_BYTES
 
 
+def _section(parent: dict, key: str, where: str) -> dict:
+    """Return ``parent[key]`` when it is a mapping; ``{}`` (with a warning) otherwise."""
+    value = parent.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        _log.warning('config.yaml: %s must be a mapping, got %s; ignoring it', where, type(value).__name__)
+        return {}
+    return value
+
+
+def _typed_bool(section: dict, key: str, default: bool, where: str) -> bool:
+    """Return ``section[key]`` if it is a real bool; ``default`` (with a warning) otherwise.
+
+    ``bool('false')`` is True, so a quoted YAML value must not be coerced.
+    """
+    value = section.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        _log.warning('config.yaml: %s must be true or false, got %r; using %r', where, value, default)
+        return default
+    return value
+
+
+def _typed_int(section: dict, key: str, default: int, where: str) -> int:
+    """Return ``section[key]`` if it is an int (not a bool); ``default`` (with a warning) otherwise."""
+    value = section.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        _log.warning('config.yaml: %s must be an integer, got %r; using %r', where, value, default)
+        return default
+    return value
+
+
+def _typed_str_list(section: dict, key: str, default: list[str], where: str) -> list[str]:
+    """Return ``section[key]`` if it is a list of strings; a copy of ``default`` (with a warning) otherwise.
+
+    ``list('%1')`` would split a string into characters, so a bare string is
+    rejected rather than converted.
+    """
+    value = section.get(key)
+    if value is None:
+        return list(default)
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        _log.warning('config.yaml: %s must be a list of strings, got %r; using %r', where, value, default)
+        return list(default)
+    return list(value)
+
+
 def get_messaging_tmux_adapter_config() -> MessagingTmuxAdapterConfig:
-    """Read tmux adapter config from global config YAML; defaults to all-off."""
+    """Read tmux adapter config from global config YAML; defaults to all-off.
+
+    A value of the wrong type is logged and replaced by its default, so a
+    malformed entry can only make the adapter more restrictive, never enable it.
+    """
     cfg = _read_yaml(_config_path())
-    messaging: dict = cfg.get('messaging', {}) or {}
-    tmux: dict = messaging.get('tmux', {}) or {}
+    messaging = _section(cfg, 'messaging', 'messaging')
+    tmux = _section(messaging, 'tmux', 'messaging.tmux')
     return MessagingTmuxAdapterConfig(
-        enabled=bool(tmux.get('enabled', False)),
-        pane_allowlist=list(tmux.get('pane_allowlist', [])),
-        sender_allowlist=list(tmux.get('sender_allowlist', [])),
-        scope_allowlist=list(tmux.get('scope_allowlist', ['user'])),
-        max_body_bytes=int(tmux.get('max_body_bytes', 8192)),
+        enabled=_typed_bool(tmux, 'enabled', False, 'messaging.tmux.enabled'),
+        pane_allowlist=_typed_str_list(tmux, 'pane_allowlist', [], 'messaging.tmux.pane_allowlist'),
+        sender_allowlist=_typed_str_list(tmux, 'sender_allowlist', [], 'messaging.tmux.sender_allowlist'),
+        scope_allowlist=_typed_str_list(tmux, 'scope_allowlist', ['user'], 'messaging.tmux.scope_allowlist'),
+        max_body_bytes=_typed_int(tmux, 'max_body_bytes', 8192, 'messaging.tmux.max_body_bytes'),
     )

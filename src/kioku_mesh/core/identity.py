@@ -65,8 +65,9 @@ class IdentitySource(str, Enum):
 
 # Characters that would corrupt the Zenoh key expression
 # (mem/obs/{agent_family}/{client_id}/{pc_id}/{session_id}/{observation_id}).
-# Identity segments are user-controlled (env or default-derived from hostname)
-# so sanitize before letting them into the key namespace.
+# Identity segments are user-controlled (env, the pc_id file, or default-derived
+# from user / hostname), so every one of them is sanitized before it enters the
+# key namespace.
 _ZENOH_UNSAFE_CHARS = ('/', '*', '?', '$', '#', '\n', '\r', '\t')
 
 
@@ -219,10 +220,13 @@ def get_pc_id() -> str:
 
 
 def _read_pc_id_file(p: pathlib.Path) -> str | None:
-    """Return the stored pc_id if the file exists with non-empty content."""
+    """Return the stored pc_id if the file exists with non-empty content.
+
+    The content is sanitized as a key segment like every other identity value.
+    """
     if not p.exists():
         return None
-    value = p.read_text().strip()
+    value = _sanitize_key_segment(p.read_text(), '')
     return value or None
 
 
@@ -293,7 +297,7 @@ def resolve_agent_family() -> tuple[str, IdentitySource]:
     """
     v = os.environ.get('KIOKU_MESH_AGENT_FAMILY', '').strip()
     if v:
-        return v, IdentitySource.ENV
+        return _sanitize_key_segment(v, 'unknown'), IdentitySource.ENV
     detected = detect_agent_family()
     if detected:
         return detected, IdentitySource.DETECTED
@@ -327,7 +331,7 @@ def resolve_client_id() -> tuple[str, IdentitySource]:
     """
     v = os.environ.get('KIOKU_MESH_CLIENT_ID', '').strip()
     if v:
-        return v, IdentitySource.ENV
+        return _sanitize_key_segment(v, 'user@host'), IdentitySource.ENV
     user = _sanitize_key_segment(_default_user_name(), 'user')
     host = _sanitize_key_segment(_default_short_hostname(), 'host')
     return f'{user}@{host}', IdentitySource.DEFAULT
@@ -347,13 +351,14 @@ def get_session_id() -> str:
     """Return the session id, resolved once per process.
 
     Precedence:
-        - ``KIOKU_MESH_SESSION_ID`` env var if set
+        - ``KIOKU_MESH_SESSION_ID`` env var if set (sanitized as a key segment;
+          a blank value counts as unset)
         - auto-generated ``{YYYYMMDDTHHMMSSZ}-{short-uuid}``
     """
     global _session_id_cache
     if _session_id_cache is not None:
         return _session_id_cache
-    sid = os.environ.get('KIOKU_MESH_SESSION_ID', '')
+    sid = _sanitize_key_segment(os.environ.get('KIOKU_MESH_SESSION_ID', ''), '')
     if not sid:
         ts = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         sid = f'{ts}-{uuid.uuid4().hex[:8]}'

@@ -286,3 +286,52 @@ def test_client_id_default_sanitizes_zenoh_unsafe_chars(monkeypatch: pytest.Monk
 )
 def test_sanitize_key_segment(raw: str, expected: str) -> None:
     assert _sanitize_key_segment(raw, 'fb') == expected
+
+
+# -- env / pc_id file values go through the same key-segment sanitizer ------------
+
+
+@pytest.mark.parametrize('raw', ['a/b', 'x/**', 's/1?'])
+def test_agent_family_env_is_sanitized(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv('KIOKU_MESH_AGENT_FAMILY', raw)
+    value, source = resolve_agent_family()
+    assert value == _sanitize_key_segment(raw, 'unknown')
+    assert not set(value) & {'/', '*', '?'}
+    assert source is IdentitySource.ENV
+
+
+@pytest.mark.parametrize('raw', ['a/b', 'x/**', 's/1?'])
+def test_client_id_env_is_sanitized(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv('KIOKU_MESH_CLIENT_ID', raw)
+    value, source = resolve_client_id()
+    assert value == _sanitize_key_segment(raw, 'user@host')
+    assert not set(value) & {'/', '*', '?'}
+    assert source is IdentitySource.ENV
+
+
+@pytest.mark.parametrize('raw', ['a/b', 'x/**', 's/1?'])
+def test_session_id_env_is_sanitized(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    identity.reset_caches()
+    monkeypatch.setenv('KIOKU_MESH_SESSION_ID', raw)
+    value = identity.get_session_id()
+    assert value == _sanitize_key_segment(raw, '')
+    assert not set(value) & {'/', '*', '?'}
+
+
+def test_session_id_env_blank_falls_back_to_generated(monkeypatch: pytest.MonkeyPatch) -> None:
+    identity.reset_caches()
+    monkeypatch.setenv('KIOKU_MESH_SESSION_ID', '   ')
+    value = identity.get_session_id()
+    assert value.strip() == value
+    assert value
+
+
+def test_pc_id_file_content_is_sanitized(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv('KIOKU_MESH_STATE_DIR', str(tmp_path))
+    identity.reset_caches()
+    (tmp_path / 'pc_id').write_text('a/b*c?\n')
+    value = identity.get_pc_id()
+    assert value == 'a-b-c-'
