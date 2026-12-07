@@ -10,6 +10,7 @@ an explicit promote() call result in a save_observation call.
 from __future__ import annotations
 
 from datetime import timezone
+import json
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from kioku_mesh.core import config as _config
@@ -147,6 +148,17 @@ def _visibility_for_scope(scope: str) -> str:
     return kind
 
 
+def _is_save_success(result: Any) -> bool:
+    """Return True if a ``save_fn`` result is a successful save_observation response."""
+    if not isinstance(result, str):
+        return False
+    try:
+        parsed = json.loads(result)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and bool(parsed.get('observation_id'))
+
+
 class MessageMemoryBridge:
     """Promotes selected messages from the messaging layer to memory (save_observation).
 
@@ -171,6 +183,8 @@ class MessageMemoryBridge:
             True if save_observation was called, False otherwise.
 
         Raises:
+            RuntimeError: If ``save_fn`` reports a failed save; the message is
+                not marked promoted, so it can be promoted again.
             ValueError: If required fields (msg_id, sender_id, scope) are absent,
                 or the scope is not one this host can save into (see
                 :func:`_visibility_for_scope`).
@@ -208,7 +222,7 @@ class MessageMemoryBridge:
                 created_str = str(created_at)
         summary = f'[promoted from msg:{msg_id[:8]}] {created_str}'.strip()
 
-        self._save_fn(
+        result = self._save_fn(
             content=content,
             subject=subject,
             memory_type='note',
@@ -218,6 +232,12 @@ class MessageMemoryBridge:
             summary=summary,
             visibility=visibility,
         )
+
+        # save_observation reports a failed save by *returning* a plain-text
+        # message; a success is a JSON object carrying observation_id. Treating
+        # the former as success would mark msg_id promoted and lose the memory.
+        if not _is_save_success(result):
+            raise RuntimeError(f'save_observation failed for msg {msg_id!r}; not marked promoted: {result!r}')
 
         self._promoted_ids.add(msg_id)
         # TODO(Phase 5): promote() の戻り値を bool → PromotionResult(success, observation_id, visibility) に拡張予定

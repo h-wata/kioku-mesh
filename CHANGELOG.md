@@ -28,6 +28,7 @@ ADR-0030.
   put が失敗し続ける行は drain 後に末尾へ回し、put 成功後の index 反映の失敗では行を残さない
   (A-B08, Refs #349)
 - `execute_bulk_purge` は obs の削除に失敗した match では対応する tomb を消さないようにした。従来は obs が残ったまま tomb だけ消え、論理削除済みの obs が復活しうる状態になっていた (#350 A-B20)
+- `MessageMemoryBridge.promote` が `save_observation` の保存失敗（文字列の戻り値）を成功扱いにして promoted 済みにしていたのを、`RuntimeError` を送出し再 promote 可能なままにするよう修正 (#355 B-B04)
 
 ## [1.3.0] - 2026-12-07
 

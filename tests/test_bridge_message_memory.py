@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from datetime import timezone
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -46,7 +47,7 @@ def _local_scope_ids(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _make_bridge() -> tuple[MessageMemoryBridge, MagicMock]:
-    save_fn = MagicMock(return_value='saved: obs-id-001 (visibility=team)')
+    save_fn = MagicMock(return_value=json.dumps({'observation_id': 'obs-id-001', 'visibility': 'team'}))
     bridge = MessageMemoryBridge(save_fn)
     return bridge, save_fn
 
@@ -212,6 +213,18 @@ class TestIdempotency:
         assert result2 is False
         save_fn.assert_called_once()
 
+    def test_save_failure_is_not_treated_as_promoted(self) -> None:
+        bridge, save_fn = _make_bridge()
+        save_fn.return_value = "memory_type must be one of ['note']. got: 'x'"
+        msg = _make_msg(promote_hint=True)
+        with pytest.raises(RuntimeError):
+            bridge.promote(msg)
+        # The failed message can be promoted again, and the retry saves it.
+        save_fn.return_value = json.dumps({'observation_id': 'obs-id-002', 'visibility': 'team'})
+        assert bridge.promote(msg) is True
+        assert save_fn.call_count == 2
+        assert bridge.promote(msg) is False
+
     def test_different_msg_ids_both_promoted(self) -> None:
         bridge, save_fn = _make_bridge()
         msg_a = _make_msg(promote_hint=True)
@@ -339,7 +352,7 @@ class TestSaveFnFailurePath:
 
         # 同じ msg_id で再度 promote() を呼べること
         save_fn.side_effect = None
-        save_fn.return_value = 'saved: obs-retry (visibility=team)'
+        save_fn.return_value = json.dumps({'observation_id': 'obs-retry', 'visibility': 'team'})
         result = bridge.promote(msg)
         assert result is True
         assert msg.msg_id in bridge._promoted_ids
