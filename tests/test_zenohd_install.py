@@ -292,3 +292,123 @@ def test_release_urls_regression_linux_gnu() -> None:
     assert urls['zenoh_backend_rocksdb'].endswith(
         '/zenoh-backend-rocksdb-1.9.0-x86_64-unknown-linux-gnu-standalone.zip'
     )
+
+
+def test_release_urls_rejects_invalid_version() -> None:
+    for bad in ('1.0', '1.0.0/../x', 'v1.0.0', 'latest', '', '1.0.0 ', '1.0.0\n'):
+        with pytest.raises(ValueError, match='version'):
+            zenohd_install.release_urls(bad, 'x86_64-unknown-linux-gnu')
+
+
+def test_release_urls_accepts_valid_versions() -> None:
+    assert '1.9.0' in zenohd_install.release_urls('1.9.0', 'x86_64-unknown-linux-gnu')['zenohd']
+    assert '1.9.0-rc.1' in zenohd_install.release_urls('1.9.0-rc.1', 'x86_64-unknown-linux-gnu')['zenohd']
+
+
+# ---------------------------------------------------------------------------
+# extract_binary: atomic overwrite / directory entries (#360)
+# ---------------------------------------------------------------------------
+
+
+def _zip_with(path: Path, entries: dict[str, bytes]) -> Path:
+    with zipfile.ZipFile(path, 'w') as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return path
+
+
+def _leftovers(d: Path, keep: set[str]) -> list[str]:
+    return sorted(p.name for p in d.iterdir() if p.name not in keep)
+
+
+def test_extract_binary_overwrite_uses_replace_and_mode_755(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dest_dir = tmp_path / 'bin'
+    dest_dir.mkdir()
+    (dest_dir / 'zenohd').write_bytes(b'old')
+    archive = _zip_with(tmp_path / 'z.zip', {'zenohd': b'new'})
+
+    import os
+
+    calls: list[tuple[str, str]] = []
+    real_replace = os.replace
+    monkeypatch.setattr(os, 'replace', lambda a, b: (calls.append((str(a), str(b))), real_replace(a, b))[1])
+    # writing straight to dest would bypass os.replace
+    result = extract_binary(archive, 'zenohd', dest_dir)
+
+    assert calls and calls[-1][1] == str(dest_dir / 'zenohd')
+    assert Path(calls[-1][0]).parent == dest_dir
+    assert result.read_bytes() == b'new'
+    assert (result.stat().st_mode & 0o777) == 0o755
+    assert _leftovers(dest_dir, {'zenohd'}) == []
+
+
+def test_extract_binary_failure_keeps_old_dest_and_cleans_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dest_dir = tmp_path / 'bin'
+    dest_dir.mkdir()
+    (dest_dir / 'zenohd').write_bytes(b'old')
+    archive = _zip_with(tmp_path / 'z.zip', {'zenohd': b'new'})
+
+    import os
+
+    def boom(fd: int) -> None:
+        raise OSError('disk error')
+
+    monkeypatch.setattr(os, 'fsync', boom)
+    with pytest.raises(OSError, match='disk error'):
+        extract_binary(archive, 'zenohd', dest_dir)
+    assert (dest_dir / 'zenohd').read_bytes() == b'old'
+    assert _leftovers(dest_dir, {'zenohd'}) == []
+
+
+def test_extract_binary_skips_directory_entry_zip(tmp_path: Path) -> None:
+    archive = tmp_path / 'z.zip'
+    with zipfile.ZipFile(archive, 'w') as zf:
+        zf.writestr('zenohd/', b'')  # directory entry named like the binary
+    with pytest.raises(FileNotFoundError, match='zenohd'):
+        extract_binary(archive, 'zenohd', tmp_path / 'bin')
+    assert not (tmp_path / 'bin' / 'zenohd').exists()
+
+
+def test_extract_binary_skips_directory_entry_then_finds_file_zip(tmp_path: Path) -> None:
+    archive = tmp_path / 'z.zip'
+    with zipfile.ZipFile(archive, 'w') as zf:
+        zf.writestr('zenohd/', b'')
+        zf.writestr('pkg/zenohd', b'real')
+    result = extract_binary(archive, 'zenohd', tmp_path / 'bin')
+    assert result.read_bytes() == b'real'
+
+
+def test_extract_binary_skips_directory_entry_tar(tmp_path: Path) -> None:
+    archive = tmp_path / 'z.tar.gz'
+    with tarfile.open(archive, 'w:gz') as tf:
+        d = tarfile.TarInfo(name='zenohd')
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+    with pytest.raises(FileNotFoundError, match='zenohd'):
+        extract_binary(archive, 'zenohd', tmp_path / 'bin')
+    assert not (tmp_path / 'bin' / 'zenohd').exists()
+
+
+def test_install_second_file_failure_keeps_old_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    (bin_dir / 'zenohd').write_bytes(b'old-zenohd')
+    lib = zenohd_install._rocksdb_lib_name()
+    (bin_dir / lib).write_bytes(b'old-lib')
+
+    monkeypatch.setattr(zenohd_install, 'detect_target', lambda: 'x86_64-unknown-linux-gnu')
+
+    def fake_download(url: str, dest: Path, repo: str, tag: str, asset: str) -> Path:
+        # the rocksdb archive lacks the plugin library -> second extraction fails
+        if 'rocksdb' in repo:
+            _zip_with(dest, {'unrelated.txt': b'x'})
+        else:
+            _zip_with(dest, {'zenohd': b'new-zenohd'})
+        return dest
+
+    monkeypatch.setattr(zenohd_install, 'download_and_verify', fake_download)
+    with pytest.raises(FileNotFoundError):
+        zenohd_install.install('1.9.0', bin_dir)
+    assert (bin_dir / 'zenohd').read_bytes() == b'old-zenohd'
+    assert (bin_dir / lib).read_bytes() == b'old-lib'
+    assert _leftovers(bin_dir, {'zenohd', lib}) == []

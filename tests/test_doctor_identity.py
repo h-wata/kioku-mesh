@@ -184,21 +184,23 @@ def test_missing_config_file_passes(tmp_path: Path) -> None:
     assert 'no MCP client config found' in result.summary
 
 
-def test_malformed_json_is_skipped_not_failed(tmp_path: Path) -> None:
+def test_malformed_json_warns_and_is_not_counted_as_inspected(tmp_path: Path) -> None:
     cfg = tmp_path / '.claude.json'
     cfg.write_text('{ this is not json', encoding='utf-8')
     result = check_identity([cfg], observations=[])
-    assert result.status is CheckStatus.PASS
+    assert result.status is CheckStatus.WARN
+    assert str(cfg) in result.summary
+    assert result.details['unreadable_configs'] == [str(cfg)]
     # Unparseable files are not counted as inspected: the check must not
     # claim coverage of a file it could not read.
     assert result.details['inspected_configs'] == []
 
 
-def test_malformed_toml_is_skipped_not_failed(tmp_path: Path) -> None:
+def test_malformed_toml_warns_and_is_not_counted_as_inspected(tmp_path: Path) -> None:
     cfg = tmp_path / 'config.toml'
     cfg.write_text('[mcp_servers.kioku_mesh\ncommand = ', encoding='utf-8')
     result = check_identity([cfg], observations=[])
-    assert result.status is CheckStatus.PASS
+    assert result.status is CheckStatus.WARN
     assert result.details['inspected_configs'] == []
 
 
@@ -449,3 +451,39 @@ def test_legacy_identity_config_exits_two_end_to_end(tmp_path: Path) -> None:
     cfg = _write_claude_config(tmp_path / '.claude.json', {'MESH_MEM_AGENT_FAMILY': 'claude'})
     result = check_identity([cfg], observations=[])
     assert doctor.exit_code_for(doctor.worst_status([result])) == 2
+
+
+# -- B-B33: CLAUDE_CONFIG_DIR / unreadable configs ------------------------------
+
+
+def test_default_paths_follow_claude_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(tmp_path))
+    paths = doctor._default_identity_config_paths()
+    assert tmp_path / '.claude.json' in paths
+    assert Path.home() / '.claude.json' not in paths or Path.home() == tmp_path
+
+
+def test_legacy_env_under_claude_config_dir_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_dir = tmp_path / 'cc'
+    cfg_dir.mkdir()
+    _write_claude_config(cfg_dir / '.claude.json', {'MESH_MEM_AGENT_FAMILY': 'claude'})
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(cfg_dir))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    result = check_identity(observations=[])
+    assert result.status is CheckStatus.FAIL
+    assert str(cfg_dir / '.claude.json') in result.summary
+
+
+def test_unreadable_config_warns(tmp_path: Path) -> None:
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip('root ignores file modes')
+    cfg = _write_claude_config(tmp_path / '.claude.json', {})
+    cfg.chmod(0o000)
+    try:
+        result = check_identity([cfg], observations=[])
+    finally:
+        cfg.chmod(0o600)
+    assert result.status is CheckStatus.WARN
+    assert result.details['unreadable_configs'] == [str(cfg)]

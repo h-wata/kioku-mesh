@@ -1870,3 +1870,30 @@ def test_cli_mcp_install_repair_does_not_require_kioku_mesh_mcp_on_path(
     rc = cli_main(['mcp', 'install', '--client', 'codex-cli', '--repair'])
     assert rc == 0
     assert 'KIOKU_MESH_CLIENT_ID = "codex-cli"' in target.read_text()
+
+
+def _claude_list_run(stdout: str, calls: list[list[str]]) -> Callable[[list[str]], subprocess.CompletedProcess[str]]:
+    def fake_run(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if argv[1:3] == ['mcp', 'list']:
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr='')
+        return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+
+    return fake_run
+
+
+def test_install_claude_code_partial_name_is_not_registered() -> None:
+    plan = InstallPlan(client=MCPClient.CLAUDE_CODE, name='kioku', command='/x/mesh-mem-mcp', env={})
+    calls: list[list[str]] = []
+    run = _claude_list_run('foo-kioku: /y - Connected\nkioku_extra: /z - Connected\n', calls)
+    msg = install_claude_code(plan, run=run, which=lambda _n: '/usr/bin/claude')
+    assert 'registered kioku' in msg
+    assert calls[-1][1:4] == ['mcp', 'add', 'kioku']
+
+
+def test_install_claude_code_exact_line_is_registered() -> None:
+    plan = InstallPlan(client=MCPClient.CLAUDE_CODE, name='kioku', command='/x/mesh-mem-mcp', env={})
+    calls: list[list[str]] = []
+    run = _claude_list_run('foo-kioku: /y - Connected\nkioku: /old - Connected\n', calls)
+    msg = install_claude_code(plan, run=run, which=lambda _n: '/usr/bin/claude')
+    assert msg.startswith('error:') and 'already registered' in msg

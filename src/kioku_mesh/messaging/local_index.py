@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 import os
 from pathlib import Path
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS messages (
     scope                TEXT NOT NULL,
     created_at           TEXT NOT NULL,
     expires_at           TEXT,
+    ttl_sec              INTEGER,
     is_acked             INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (msg_id, recipient_session_id)
 );
@@ -271,6 +273,28 @@ def _add_missing_tombstone_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f'ALTER TABLE message_tombstones ADD COLUMN {column} TEXT')
 
 
+def _ttl_deadline_passed(created_iso: str, ttl_sec: int, now: datetime) -> bool:
+    """Return True if ``created_iso + ttl_sec`` is at or before ``now``; unparseable rows never expire."""
+    try:
+        created = datetime.fromisoformat(created_iso.rstrip('Z'))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        return now >= created + timedelta(seconds=ttl_sec)
+    except (ValueError, OverflowError):
+        return False
+
+
+def _add_missing_message_columns(conn: sqlite3.Connection) -> None:
+    """Add ``messages.ttl_sec`` to a database created before purge honoured ttl_sec.
+
+    Rows that predate the column keep ``ttl_sec`` NULL: the original value was
+    never stored, so they stay governed by ``expires_at`` alone as before.
+    """
+    existing = {row[1] for row in conn.execute('PRAGMA table_info(messages)')}
+    if 'ttl_sec' not in existing:
+        conn.execute('ALTER TABLE messages ADD COLUMN ttl_sec INTEGER')
+
+
 def _add_missing_quarantine_columns(conn: sqlite3.Connection) -> None:
     """Add the v4 provenance column to a quarantine table created by older code.
 
@@ -345,6 +369,9 @@ class LocalMessageIndex:
             conn.executescript(_DDL)
             conn.commit()
             _migrate(conn)
+            # After _migrate so a failed upgrade leaves the original database untouched.
+            _add_missing_message_columns(conn)
+            conn.commit()
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -546,9 +573,9 @@ class LocalMessageIndex:
         is_acked: int,
     ) -> None:
         conn.execute(
-            'INSERT INTO messages (msg_id, recipient_session_id, scope, created_at, expires_at, is_acked)'
-            ' VALUES (?, ?, ?, ?, ?, ?)',
-            (msg.msg_id, recipient_session_id, msg.scope, created_iso, expires_iso, is_acked),
+            'INSERT INTO messages (msg_id, recipient_session_id, scope, created_at, expires_at, ttl_sec, is_acked)'
+            ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (msg.msg_id, recipient_session_id, msg.scope, created_iso, expires_iso, msg.ttl_sec, is_acked),
         )
 
     @staticmethod
@@ -751,11 +778,22 @@ class LocalMessageIndex:
         with self._connect() as conn:
             try:
                 conn.execute('BEGIN IMMEDIATE')
-                expiring = conn.execute(
-                    'SELECT msg_id, recipient_session_id, created_at, expires_at FROM messages'
-                    ' WHERE expires_at IS NOT NULL AND expires_at <= ?',
-                    (now_iso,),
-                ).fetchall()
+                # expires_at wins when present; otherwise created_at + ttl_sec
+                # (same precedence as models.is_expired). The ttl deadline is
+                # computed in Python: the stored ISO strings carry microseconds.
+                expiring = list(
+                    conn.execute(
+                        'SELECT msg_id, recipient_session_id, created_at, expires_at FROM messages'
+                        ' WHERE expires_at IS NOT NULL AND expires_at <= ?',
+                        (now_iso,),
+                    ).fetchall()
+                )
+                for r in conn.execute(
+                    'SELECT msg_id, recipient_session_id, created_at, expires_at, ttl_sec FROM messages'
+                    ' WHERE expires_at IS NULL AND ttl_sec IS NOT NULL'
+                ).fetchall():
+                    if _ttl_deadline_passed(r['created_at'], r['ttl_sec'], effective_now):
+                        expiring.append(r)
                 if not expiring:
                     conn.rollback()
                     return 0
