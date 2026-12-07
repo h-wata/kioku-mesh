@@ -14,7 +14,7 @@ PY
 )
 
 OUTPUT=$(
-  mesh-mem search \
+  kioku-mesh search \
     --project "$PROJECT" \
     --since "$SINCE" \
     --limit 10 \
@@ -25,4 +25,4 @@ if [ -z "$OUTPUT" ]; then
   exit 0
 fi
 
-printf '## Recent mesh-mem context (project: %s, last 7d)\n%s\n' "$PROJECT" "$OUTPUT"
+printf '## Recent kioku-mesh context (project: %s, last 7d)\n%s\n' "$PROJECT" "$OUTPUT"

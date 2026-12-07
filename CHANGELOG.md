@@ -16,6 +16,8 @@ ADR-0030.
 
 ### Fixed
 
+- doctor: チェックが 1 つ例外を出すと全体がトレースバックで終わる問題を直し、そのチェックを FAIL として報告して残りを続けるようにした (B-B32, Closes #357)。`check_identity` が `CLAUDE_CONFIG_DIR` を無視して `~/.claude.json` を見ていた問題を、installer と同じ解決関数で直し、読めない / 壊れた config は PASS でなく WARN にした (B-B33, Closes #357)。
+- hooks: `scripts/hooks/session-start.sh` が配布されていない `mesh-mem` コマンドを呼んで exit 127 で終わる問題を、現行の `kioku-mesh` に直した (B-B34, Closes #358)。
 - purge / gc: `_scan_obs_by_pc_id` が dict でない payload 1 件で全体を落とす問題を直し、その行だけ警告を出して飛ばすようにした (A-B21)。gc の時刻計算が UTC 以外の tz-aware な `now` を UTC として整形していたのを、`astimezone(UTC)` で正規化するようにした (A-B22)。tombstone gc が tomb を先に消すため obs の削除に失敗すると論理削除済みの obs が復活しうる問題を、obs を先に消す順序にして直した (#372, Closes #350)。
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
