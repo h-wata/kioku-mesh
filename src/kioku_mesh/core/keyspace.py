@@ -49,7 +49,7 @@ VALID_VISIBILITIES: frozenset[str] = frozenset({'', 'mesh', 'user', 'team'})
 # Use VALID_VISIBILITIES for read-path and deserialization checks.
 VALID_WRITE_VISIBILITIES: frozenset[str] = frozenset({'mesh', 'user', 'team'})
 
-_SCOPE_SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+_SCOPE_SLUG_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 
 
 def validate_scope_slug(visibility: str, scope_id: str) -> None:
@@ -63,7 +63,7 @@ def validate_scope_slug(visibility: str, scope_id: str) -> None:
     """
     if not scope_id:
         raise ValueError(f"visibility '{visibility}' requires a scope_id (user_id / team_id)")
-    if not _SCOPE_SLUG_RE.match(scope_id):
+    if not _SCOPE_SLUG_RE.fullmatch(scope_id):
         raise ValueError(
             f'scope_id for visibility {visibility!r} must match [A-Za-z0-9][A-Za-z0-9._-]*'
             f' (max 64 chars); got {scope_id!r}'
@@ -116,19 +116,35 @@ def tomb_key(
     return f'{prefix}/{TOMB_MARKER}/{agent_family}/{client_id}/{pc_id}/{session_id}/{observation_id}'
 
 
+def _swap_marker(key_expr: str, src: str, dst: str) -> str:
+    """Replace the ``src`` marker segment of a canonical key with ``dst``.
+
+    A canonical key ends with ``{marker}/{agent}/{client}/{pc}/{session}/{id}``,
+    so the marker sits a fixed number of segments from the end. Position-based
+    (not substring) replacement keeps a scope id named ``obs`` / ``tomb`` from
+    being mistaken for the marker.
+    """
+    parts = key_expr.split('/')
+    idx = len(parts) - (_IDENTITY_SEGMENTS + 2)
+    if idx < 1 or parts[idx] != src:
+        raise ValueError(f'not a canonical {src} key: {key_expr!r}')
+    parts[idx] = dst
+    return '/'.join(parts)
+
+
 def mirror_to_tomb_key(obs_key_expr: str) -> str:
     """Convert a canonical obs key into its mirrored tomb key (any namespace).
 
-    Marker-relative replacement, so it works for legacy and tiered shapes
-    alike. Callers must pass canonical obs keys (validate with
-    :func:`obs_id_from_key` first when the key came off the wire).
+    The marker segment is located by position from the end, so it works for
+    legacy and tiered shapes alike, including scope ids named ``obs`` /
+    ``tomb``. Raises ``ValueError`` when the key is not a canonical obs key.
     """
-    return obs_key_expr.replace(f'/{OBS_MARKER}/', f'/{TOMB_MARKER}/', 1)
+    return _swap_marker(obs_key_expr, OBS_MARKER, TOMB_MARKER)
 
 
 def mirror_to_obs_key(tomb_key_expr: str) -> str:
     """Inverse of :func:`mirror_to_tomb_key` for canonical tomb keys."""
-    return tomb_key_expr.replace(f'/{TOMB_MARKER}/', f'/{OBS_MARKER}/', 1)
+    return _swap_marker(tomb_key_expr, TOMB_MARKER, OBS_MARKER)
 
 
 def broadcast_obs_selector(observation_id: str) -> str:
