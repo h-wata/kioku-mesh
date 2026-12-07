@@ -16,6 +16,7 @@ ADR-0030.
 
 ### Fixed
 
+- storage render / raw store: `payload_scope_counts` が壊れた JSON 1 行で空の結果を返す問題を、その行だけ飛ばすことで直した (A-B04)。DB パスの `#` / `?` を URI エスケープして、そうしたパスでも数えられるようにした (A-B05)。`LocalRawStore` が raw.db を開くたびに `raw_schema_version` を現行値で上書きしていたのを、既存値が無いときだけ書くようにし、現行より新しい版なら `RawSchemaTooNewError` で開くのを拒否するようにした (A-B12, Closes #351)。
 - purge / gc: `_scan_obs_by_pc_id` が dict でない payload 1 件で全体を落とす問題を直し、その行だけ警告を出して飛ばすようにした (A-B21)。gc の時刻計算が UTC 以外の tz-aware な `now` を UTC として整形していたのを、`astimezone(UTC)` で正規化するようにした (A-B22)。tombstone gc が tomb を先に消すため obs の削除に失敗すると論理削除済みの obs が復活しうる問題を、obs を先に消す順序にして直した (#372, Closes #350)。
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
