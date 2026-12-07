@@ -31,6 +31,8 @@ import pytest
 
 from kioku_mesh.messaging import local_index as local_index_module
 from kioku_mesh.messaging import orphan_acks
+from kioku_mesh.messaging.limits import MAX_BODY_BYTES
+from kioku_mesh.messaging.limits import MAX_RESPONSE_ITEM_BYTES
 from kioku_mesh.messaging.local_index import LocalMessageIndex
 from kioku_mesh.messaging.models import Ack
 from kioku_mesh.messaging.models import Message
@@ -1199,3 +1201,49 @@ def test_record_ack_holds_the_write_lock_across_its_check_and_write(
 
     assert rival_verdicts, 'another writer could open a transaction mid-record_ack: the window is still open'
     assert index.is_acked('acking', 'sess-a') is True
+
+
+def _expired_arrival_session(msg_id: str, *, body: str, subject: str = '') -> MagicMock:
+    """Zenoh session returning one expired arrival; ``subject`` rides in the raw JSON."""
+    msg = _msg(msg_id, session='n4-sess', expires_at=_now() - timedelta(seconds=1), body=body)
+    data = json.loads(msg.to_json())
+    if subject:
+        data['subject'] = subject
+    reply = MagicMock()
+    reply.ok = MagicMock()
+    reply.ok.key_expr = f'msg/mesh/inbox/session/n4-sess/{msg_id}'
+    reply.ok.payload.to_bytes.return_value = json.dumps(data).encode('utf-8')
+    session = MagicMock()
+    session.get.return_value = [reply]
+    return session
+
+
+@pytest.mark.parametrize(
+    ('body', 'subject'),
+    [('x' * 1_000_000, ''), ('ok', 'S' * 1_000_000), ('x' * (MAX_BODY_BYTES + 1), '')],
+    ids=['huge-body', 'huge-subject', 'body-one-over-limit'],
+)
+def test_check_messages_diagnostics_are_bounded_like_ordinary_mail(tmp_path: Path, body: str, subject: str) -> None:
+    """A diagnostic entry carries the message under the same per-item cap as the normal path."""
+    session = _expired_arrival_session('bigdiag', body=body, subject=subject)
+
+    result = _check_messages(tmp_path, _msg('bigdiag'), 'n4-sess', zenoh_session=session)
+
+    assert result['count'] == 0
+    (diag,) = result['diagnostics']
+    assert diag['code'] == 'expired_on_arrival'
+    assert len(json.dumps(diag, ensure_ascii=False).encode('utf-8')) <= MAX_RESPONSE_ITEM_BYTES
+    assert diag['message']['body_rejected'] is True
+    assert len(diag['message']['body']) < 4096
+    assert diag['message']['subject'] == ''
+
+
+def test_check_messages_diagnostics_keep_a_small_payload(tmp_path: Path) -> None:
+    session = _expired_arrival_session('smalldiag', body='still readable', subject='hi')
+
+    result = _check_messages(tmp_path, _msg('smalldiag'), 'n4-sess', zenoh_session=session)
+
+    (diag,) = result['diagnostics']
+    assert diag['message']['body'] == 'still readable'
+    assert diag['message']['subject'] == 'hi'
+    assert diag['message']['body_rejected'] is False

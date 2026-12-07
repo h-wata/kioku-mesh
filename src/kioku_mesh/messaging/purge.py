@@ -84,10 +84,11 @@ def purge_expired_msgs(
             try:
                 json_str = reply.ok.payload.to_bytes().decode('utf-8')
                 msg = Message.from_json(json_str)
+                expired = is_expired(msg)
             except Exception:  # noqa: BLE001 — skip malformed payloads
                 log.debug('purge_expired_msgs: skipping malformed payload at %s', key)
                 continue
-            if is_expired(msg):
+            if expired:
                 expired_keys.append(key)
     except Exception as e:  # noqa: BLE001
         log.warning('purge_expired_msgs: scan failed — skipping purge: %s', e)

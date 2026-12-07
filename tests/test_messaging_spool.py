@@ -5,7 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import json
 from pathlib import Path
+
+import pytest
 
 from kioku_mesh.messaging.local_index import ack_message
 from kioku_mesh.messaging.local_index import LocalMessageIndex
@@ -270,3 +273,30 @@ class TestLocalMessageIndex:
         idx = LocalMessageIndex(tmp_path / 'inbox.db')
         with pytest.raises(ValueError, match='unknown msg_id'):
             ack_message(idx, 'nonexistent-id', 'sess-abc')
+
+
+class TestMessageFromJsonTtl:
+    def _json_with_ttl(self, ttl: object) -> str:
+        msg = Message(sender_id='s', scope='mesh', payload={}, ttl_sec=900)
+        data = json.loads(msg.to_json())
+        data['ttl_sec'] = ttl
+        return json.dumps(data)
+
+    @pytest.mark.parametrize('bad_ttl', ['900', 10**30, -1, True, 1.5, [900]])
+    def test_rejects_unusable_ttl_sec(self, bad_ttl: object) -> None:
+        with pytest.raises(ValueError, match='ttl_sec'):
+            Message.from_json(self._json_with_ttl(bad_ttl))
+
+    @pytest.mark.parametrize('ttl', [None, 0, 900])
+    def test_accepts_valid_ttl_sec(self, ttl: int | None) -> None:
+        assert Message.from_json(self._json_with_ttl(ttl)).ttl_sec == ttl
+
+    def test_is_expired_does_not_raise_near_datetime_max(self) -> None:
+        msg = Message(
+            sender_id='s',
+            scope='mesh',
+            payload={},
+            ttl_sec=900,
+            created_at=datetime.max.replace(tzinfo=timezone.utc),
+        )
+        assert is_expired(msg) is False

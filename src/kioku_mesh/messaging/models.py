@@ -28,6 +28,19 @@ def _iso(dt: datetime) -> str:
     return dt.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
+# Upper bound for an inbound ttl_sec (10 years). Anything larger is not a
+# meaningful message TTL and risks overflowing datetime arithmetic.
+MAX_TTL_SEC = 10 * 365 * 24 * 3600
+
+
+def _validate_ttl_sec(value: Any) -> None:
+    """Reject a ttl_sec that is not an int within ``0..MAX_TTL_SEC`` (``None`` is allowed)."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_TTL_SEC:
+        raise ValueError(f'ttl_sec must be an integer in 0..{MAX_TTL_SEC} or null; got {value!r}')
+
+
 def _parse_dt(value: str | datetime | None) -> datetime | None:
     """Parse an ISO string or passthrough a datetime; return None for falsy input."""
     if value is None:
@@ -112,6 +125,7 @@ class Message:
         schema_fields = {f.name for f in _fields(cls) if f.name != '_extras'}
         kwargs: dict[str, Any] = {k: v for k, v in data.items() if k in schema_fields}
         kwargs['_extras'] = {k: v for k, v in data.items() if k not in schema_fields}
+        _validate_ttl_sec(kwargs.get('ttl_sec'))
         return cls(**kwargs)
 
 
@@ -139,5 +153,9 @@ def is_expired(msg: Message) -> bool:
         created = msg.created_at
         if created.tzinfo is None:
             created = created.replace(tzinfo=timezone.utc)
-        return now >= created + timedelta(seconds=msg.ttl_sec)
+        try:
+            return now >= created + timedelta(seconds=msg.ttl_sec)
+        except OverflowError:
+            # The deadline lies beyond the representable datetime range.
+            return False
     return False

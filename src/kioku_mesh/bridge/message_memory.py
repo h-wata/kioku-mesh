@@ -12,6 +12,8 @@ from __future__ import annotations
 from datetime import timezone
 from typing import Any, Callable, Protocol, runtime_checkable
 
+from kioku_mesh.core import config as _config
+
 
 @runtime_checkable
 class SaveObservationCallable(Protocol):
@@ -116,6 +118,35 @@ def _validate_message(msg: Any) -> None:
         raise ValueError('Message.scope is required for promotion')
 
 
+def _visibility_for_scope(scope: str) -> str:
+    """Map a message scope to the visibility it is saved under.
+
+    ``save_fn`` resolves the user/team id from this host's config (ADR-0019),
+    so a ``team/<id>`` or ``user/<id>`` scope is only accepted when ``<id>`` is
+    the one configured here; anything else would be saved and replicated under
+    a different scope than the message was sent to.
+
+    Raises:
+        ValueError: If the scope kind is unknown or its id does not match the
+            locally configured user/team id.
+    """
+    if scope == 'mesh':
+        return 'mesh'
+    kind, _, scope_id = scope.partition('/')
+    if kind == 'team':
+        local_id = _config.get_team_id()
+    elif kind == 'user':
+        local_id = _config.get_user_id()
+    else:
+        raise ValueError(f'Message.scope {scope!r} has no memory visibility to promote into')
+    if not scope_id or scope_id != local_id:
+        raise ValueError(
+            f'Message.scope {scope!r} does not match the locally configured {kind} id; '
+            'refusing to promote it into a different scope'
+        )
+    return kind
+
+
 class MessageMemoryBridge:
     """Promotes selected messages from the messaging layer to memory (save_observation).
 
@@ -140,9 +171,12 @@ class MessageMemoryBridge:
             True if save_observation was called, False otherwise.
 
         Raises:
-            ValueError: If required fields (msg_id, sender_id, scope) are absent.
+            ValueError: If required fields (msg_id, sender_id, scope) are absent,
+                or the scope is not one this host can save into (see
+                :func:`_visibility_for_scope`).
         """
         _validate_message(msg)
+        visibility = _visibility_for_scope(str(msg.scope))
 
         msg_id: str = msg.msg_id
 
@@ -163,17 +197,6 @@ class MessageMemoryBridge:
         importance = _importance_from_message(msg)
         references = _build_references(msg)
         tags = _build_provenance_tags(msg)
-
-        # Derive visibility from message scope (best-effort mapping)
-        scope: str = msg.scope or ''
-        if scope.startswith('team/'):
-            visibility = 'team'
-        elif scope.startswith('user/'):
-            visibility = 'user'
-        elif scope == 'mesh':
-            visibility = 'mesh'
-        else:
-            visibility = ''
 
         # created_at → summary prefix for traceability
         created_at = getattr(msg, 'created_at', None)

@@ -189,6 +189,31 @@ class TestPurgeExpiredMsgs:
         assert count == 0
         session.delete.assert_not_called()
 
+    @pytest.mark.parametrize('bad_ttl', ['900', 10**30, True, 1.5])
+    def test_bad_ttl_entry_does_not_block_other_purges(self, tmp_path: Path, bad_ttl: object) -> None:
+        """One entry with an unusable ttl_sec is skipped; valid expired entries are still deleted."""
+        bad = json.loads(_make_msg(ttl_sec=900).to_json())
+        bad['expires_at'] = None
+        bad['created_at'] = '2000-01-01T00:00:00.000000Z'
+        bad['ttl_sec'] = bad_ttl
+        bad_reply = MagicMock()
+        bad_reply.ok = MagicMock()
+        bad_reply.ok.key_expr = 'msg/mesh/inbox/session/s/bad'
+        bad_reply.ok.payload.to_bytes.return_value = json.dumps(bad).encode('utf-8')
+
+        expired_key = 'msg/mesh/inbox/session/s/old'
+        good_reply = _make_zenoh_reply(_make_msg(expires_at=_past(1)), key=expired_key)
+
+        session = MagicMock()
+        session.get.return_value = [bad_reply, good_reply]
+        index = self._make_index(tmp_path)
+
+        count, scan_ok = purge_expired_msgs(session, index)
+
+        assert scan_ok is True
+        assert count == 1
+        session.delete.assert_called_once_with(expired_key)
+
     def test_delete_failure_does_not_crash(self, tmp_path: Path) -> None:
         """A delete failure for one key does not abort the purge."""
         expired_key = 'msg/mesh/inbox/session/s/ddd'

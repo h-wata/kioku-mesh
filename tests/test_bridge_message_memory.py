@@ -38,6 +38,13 @@ def _make_msg(
     )
 
 
+@pytest.fixture(autouse=True)
+def _local_scope_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the local user/team ids the helpers' scopes belong to."""
+    monkeypatch.setenv('KIOKU_MESH_TEAM_ID', 'kioku-mesh')
+    monkeypatch.setenv('KIOKU_MESH_USER_ID', 'hwata')
+
+
 def _make_bridge() -> tuple[MessageMemoryBridge, MagicMock]:
     save_fn = MagicMock(return_value='saved: obs-id-001 (visibility=team)')
     bridge = MessageMemoryBridge(save_fn)
@@ -336,3 +343,42 @@ class TestSaveFnFailurePath:
         result = bridge.promote(msg)
         assert result is True
         assert msg.msg_id in bridge._promoted_ids
+
+
+# ---------------------------------------------------------------------------
+# Test 9: scope id は自ホストの設定と一致するものだけ昇格する
+# ---------------------------------------------------------------------------
+
+
+class TestScopeIdMustMatchLocalConfig:
+    @pytest.mark.parametrize('scope', ['team/other', 'user/someone-else', 'team/', 'user/'])
+    def test_foreign_scope_id_is_rejected(self, scope: str) -> None:
+        bridge, save_fn = _make_bridge()
+        msg = _make_msg(scope=scope, promote_hint=True)
+        with pytest.raises(ValueError, match='scope'):
+            bridge.promote(msg)
+        save_fn.assert_not_called()
+        assert msg.msg_id not in bridge._promoted_ids
+
+    def test_team_scope_rejected_when_no_team_configured(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('kioku_mesh.core.config.get_team_id', lambda: '')
+        bridge, save_fn = _make_bridge()
+        with pytest.raises(ValueError, match='scope'):
+            bridge.promote(_make_msg(scope='team/kioku-mesh', promote_hint=True))
+        save_fn.assert_not_called()
+
+    def test_unknown_scope_kind_is_rejected(self) -> None:
+        bridge, save_fn = _make_bridge()
+        with pytest.raises(ValueError, match='scope'):
+            bridge.promote(_make_msg(scope='org/acme', promote_hint=True))
+        save_fn.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ('scope', 'visibility'),
+        [('team/kioku-mesh', 'team'), ('user/hwata', 'user'), ('mesh', 'mesh')],
+    )
+    def test_matching_scope_is_promoted(self, scope: str, visibility: str) -> None:
+        bridge, save_fn = _make_bridge()
+        assert bridge.promote(_make_msg(scope=scope, promote_hint=True)) is True
+        _, kwargs = save_fn.call_args
+        assert kwargs['visibility'] == visibility

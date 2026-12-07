@@ -15,6 +15,31 @@ from __future__ import annotations
 
 import re
 
+from ..core.keyspace import validate_scope_slug
+
+# Characters that would turn a key chunk into a separator, a wildcard (``*``),
+# a verbatim chunk (``$``) or an invalid key expression (``?`` / ``#``).
+_NON_LITERAL_CHARS = frozenset('/*$?#')
+_SCOPED_MSG_TIERS = ('team', 'user')
+
+
+def validate_key_chunk(label: str, value: str) -> None:
+    """Reject an id that would not stay one literal Zenoh key chunk."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f'{label} must be a non-empty string')
+    if value in ('.', '..') or any(c in _NON_LITERAL_CHARS for c in value):
+        raise ValueError(f'{label} must be a single key chunk without any of "/*$?#"; got {value!r}')
+
+
+def validate_messaging_scope(scope: str) -> None:
+    """Accept only ``mesh``, ``team/{slug}`` or ``user/{slug}``."""
+    if scope == 'mesh':
+        return
+    tier, sep, scope_id = scope.partition('/') if isinstance(scope, str) else ('', '', '')
+    if not sep or tier not in _SCOPED_MSG_TIERS:
+        raise ValueError(f"messaging scope must be 'mesh', 'team/<id>' or 'user/<id>'; got {scope!r}")
+    validate_scope_slug(tier, scope_id)
+
 
 # TODO(Phase 2): broadcast key is a future extension; not used by direct delivery in Phase 1
 def mesh_broadcast_key(msg_id: str) -> str:
@@ -38,6 +63,9 @@ def session_inbox_key(scope: str, recipient_session_id: str, msg_id: str) -> str
     Follows the design memo pattern: msg/{scope}/inbox/session/{recipient_session_id}/{msg_id}
     so Phase 2 can use the selector msg/**/inbox/session/{current_session_id}/** to receive.
     """
+    validate_messaging_scope(scope)
+    validate_key_chunk('recipient session_id', recipient_session_id)
+    validate_key_chunk('msg_id', msg_id)
     return f'msg/{scope}/inbox/session/{recipient_session_id}/{msg_id}'
 
 
@@ -47,11 +75,17 @@ def agent_inbox_key(scope: str, recipient_agent_id: str, msg_id: str) -> str:
     Follows the design memo pattern: msg/{scope}/inbox/agent/{recipient_agent_id}/{msg_id}
     so Phase 2 can use the selector msg/**/inbox/agent/{current_agent_id}/** to receive.
     """
+    validate_messaging_scope(scope)
+    validate_key_chunk('recipient agent_id', recipient_agent_id)
+    validate_key_chunk('msg_id', msg_id)
     return f'msg/{scope}/inbox/agent/{recipient_agent_id}/{msg_id}'
 
 
 def ack_key(scope: str, msg_id: str, recipient_session_id: str) -> str:
     """Explicit ack key written by the recipient after processing a message."""
+    validate_messaging_scope(scope)
+    validate_key_chunk('msg_id', msg_id)
+    validate_key_chunk('recipient session_id', recipient_session_id)
     return f'msg/{scope}/ack/{msg_id}/{recipient_session_id}'
 
 

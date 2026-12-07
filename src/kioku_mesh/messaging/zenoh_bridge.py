@@ -74,6 +74,8 @@ class ZenohBridge:
             serialized message exceeds ``ENVELOPE_SIZE_LIMIT`` bytes. Both are
             ``ValueError`` subclasses and carry an actionable message.
         """
+        if scope != msg.scope:
+            raise ValueError(f'scope argument {scope!r} does not match msg.scope {msg.scope!r}')
         check_body_size(msg.body, limit=BODY_SIZE_LIMIT, channel='mcp', msg_id=msg.msg_id)
         payload_bytes = msg.to_json().encode('utf-8')
         check_envelope_size(payload_bytes, limit=ENVELOPE_SIZE_LIMIT, msg_id=msg.msg_id)

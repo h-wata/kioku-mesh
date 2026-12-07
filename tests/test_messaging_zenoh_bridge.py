@@ -258,3 +258,29 @@ class TestPutMessageRecipientValidation:
         msg = _make_msg(recipient_kind='agent', recipient_id='valid-agent')
         bridge.put_message(msg, 'mesh')
         mock_session.put.assert_called_once()
+
+
+class TestPutMessageKeyValidation:
+    @pytest.mark.parametrize('bad_id', ['*', '**', 'alice/x'])
+    def test_rejects_wildcard_or_multi_chunk_agent_id(self, bad_id: str) -> None:
+        mock_session = MagicMock()
+        bridge = ZenohBridge(mock_session, MessageSpool())
+        msg = _make_msg(scope='user/bob', recipient_kind='agent', recipient_id=bad_id)
+        with pytest.raises(ValueError):
+            bridge.put_message(msg, 'user/bob')
+        mock_session.put.assert_not_called()
+
+    def test_rejects_scope_argument_that_differs_from_msg_scope(self) -> None:
+        mock_session = MagicMock()
+        bridge = ZenohBridge(mock_session, MessageSpool())
+        msg = _make_msg(scope='team/acme', recipient_kind='session', recipient_id='sess-1')
+        with pytest.raises(ValueError, match='scope'):
+            bridge.put_message(msg, 'team/other')
+        mock_session.put.assert_not_called()
+
+    def test_rejects_wildcard_session_in_ack(self) -> None:
+        mock_session = MagicMock()
+        bridge = ZenohBridge(mock_session, MessageSpool())
+        with pytest.raises(ValueError):
+            bridge.put_ack('mid', 'mesh', '**')
+        mock_session.put.assert_not_called()

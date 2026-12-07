@@ -207,32 +207,50 @@ def _get_messaging_index() -> LocalMessageIndex:
 _VALID_VISIBILITIES = frozenset({'', 'user', 'team', 'mesh'})
 
 
-def _message_diagnostic(msg: Message, verdict: IngressResult) -> dict[str, object]:
+def _message_diagnostic(
+    msg: Message,
+    verdict: IngressResult,
+    envelope_reason: str | None = None,
+) -> dict[str, object]:
     """Describe a message that was withheld, including enough to act on it.
 
     The envelope travels with the diagnostic on purpose: the caller needs to see
     what it did not receive in order to decide whether the withheld payload
     matters, and a bare "count=0" is exactly the silent failure this replaces.
+    The envelope is built by :func:`_bounded_message_item`, so a diagnostic is
+    held to the same per-field and per-item size caps as ordinary mail.
     """
-    sender = msg.sender if isinstance(msg.sender, dict) else {}
-    return {
+    item = _bounded_message_item(msg, envelope_reason, acked=verdict.acked)
+    message: dict[str, object] = {
+        'subject': item['subject'],
+        'body': item['body'],
+        'body_rejected': item['body_rejected'],
+        'created_at': item['created_at'],
+        'expires_at': item['expires_at'],
+        'scope': item['scope'],
+        'sender': item['sender'],
+    }
+    if 'withheld_fields' in item:
+        message['withheld_fields'] = item['withheld_fields']
+    recipient_session_id, _ = bound_metadata_value(verdict.recipient_session_id, field='recipient_session_id')
+    diagnostic: dict[str, object] = {
         'code': verdict.code,
-        'msg_id': verdict.msg_id,
-        'recipient_session_id': verdict.recipient_session_id,
-        'message': {
-            'subject': msg._extras.get('subject', ''),  # noqa: SLF001
-            'body': msg.body if msg.body else msg.payload,
-            'created_at': msg.created_at.strftime('%Y-%m-%dT%H:%M:%S.%fZ') if msg.created_at else '',
-            'expires_at': msg.expires_at.strftime('%Y-%m-%dT%H:%M:%S.%fZ') if msg.expires_at else None,
-            'scope': msg.scope,
-            'sender': {
-                'agent_id': sender.get('agent_id', msg.sender_id),
-                'session_id': sender.get('session_id', ''),
-            },
-        },
+        'msg_id': item['msg_id'],
+        'recipient_session_id': recipient_session_id,
+        'message': message,
         'ack': dict(verdict.detail),
         'remedy': verdict.remedy or '',
     }
+    # The remedy text and the ack detail echo ids taken from the arrival, so the
+    # whole entry is measured again rather than trusting the message part alone.
+    encoded = len(json.dumps(diagnostic, ensure_ascii=False, default=str).encode('utf-8'))
+    if encoded > MAX_RESPONSE_ITEM_BYTES:
+        diagnostic['ack'] = {}
+        diagnostic['remedy'] = (
+            f'diagnostic entry is {encoded} bytes, over the {MAX_RESPONSE_ITEM_BYTES}-byte per-message '
+            f'response limit; its ack detail and remedy were withheld.'
+        )
+    return diagnostic
 
 
 def _acked_flag(
@@ -1717,7 +1735,7 @@ def check_messages(  # noqa: C901, PLR0912, PLR0915
         if verdict is not None and verdict.is_diagnostic and not asked_to_see_it:
             # Withheld from normal mail, but never without saying so: an arrival
             # on a retired or quarantined pair is the case that used to vanish.
-            diagnostics.append(_message_diagnostic(msg, verdict))
+            diagnostics.append(_message_diagnostic(msg, verdict, withheld.get(msg.msg_id)))
             continue
         if not include_expired and is_expired(msg):
             continue

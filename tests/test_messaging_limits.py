@@ -153,32 +153,34 @@ class TestZenohBridgeBoundaries:
 
     def test_empty_body_is_put(self) -> None:
         session = MagicMock()
-        ZenohBridge(session, MessageSpool()).put_message(_msg(body=''), 'mesh')
+        ZenohBridge(session, MessageSpool()).put_message(_msg(scope='mesh', body=''), 'mesh')
         session.put.assert_called_once()
 
     def test_body_exactly_at_limit_is_put(self) -> None:
         """A 64 KiB body is accepted even though the envelope adds ~434 bytes."""
         session = MagicMock()
-        ZenohBridge(session, MessageSpool()).put_message(_msg(body='x' * MAX_BODY_BYTES), 'mesh')
+        ZenohBridge(session, MessageSpool()).put_message(_msg(scope='mesh', body='x' * MAX_BODY_BYTES), 'mesh')
         session.put.assert_called_once()
 
     def test_body_one_over_limit_is_rejected(self) -> None:
         session = MagicMock()
         with pytest.raises(MessageBodyTooLarge):
-            ZenohBridge(session, MessageSpool()).put_message(_msg(body='x' * (MAX_BODY_BYTES + 1)), 'mesh')
+            ZenohBridge(session, MessageSpool()).put_message(
+                _msg(scope='mesh', body='x' * (MAX_BODY_BYTES + 1)), 'mesh'
+            )
         session.put.assert_not_called()
 
     def test_multibyte_straddling_limit_is_rejected(self) -> None:
         session = MagicMock()
         body = _JP * (MAX_BODY_BYTES // 3 + 1)
         with pytest.raises(MessageBodyTooLarge):
-            ZenohBridge(session, MessageSpool()).put_message(_msg(body=body), 'mesh')
+            ZenohBridge(session, MessageSpool()).put_message(_msg(scope='mesh', body=body), 'mesh')
         session.put.assert_not_called()
 
     def test_oversized_payload_field_is_rejected_by_envelope_cap(self) -> None:
         """A small body cannot smuggle a huge payload past the body check."""
         session = MagicMock()
-        msg = _msg(body='ok', payload={'blob': 'x' * MAX_ENVELOPE_BYTES})
+        msg = _msg(scope='mesh', body='ok', payload={'blob': 'x' * MAX_ENVELOPE_BYTES})
         with pytest.raises(MessageBodyTooLarge) as exc:
             ZenohBridge(session, MessageSpool()).put_message(msg, 'mesh')
         assert exc.value.channel == 'envelope'

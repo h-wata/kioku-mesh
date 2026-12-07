@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from kioku_mesh.messaging.keyspace import ack_key
 from kioku_mesh.messaging.keyspace import agent_inbox_key
 from kioku_mesh.messaging.keyspace import mesh_broadcast_key
@@ -105,3 +107,42 @@ class TestParseScopeFromKey:
 
     def test_empty_string_returns_none(self) -> None:
         assert parse_scope_from_key('') is None
+
+
+class TestKeyChunkValidation:
+    """Inbox / ack keys reject ids and scopes that are not a single literal key chunk."""
+
+    @pytest.mark.parametrize('bad_id', ['*', '**', 'alice/x', '..', '.', '', 'a?b', 'a#b', '$*', 'a$b'])
+    def test_agent_inbox_key_rejects_non_literal_agent_id(self, bad_id: str) -> None:
+        with pytest.raises(ValueError):
+            agent_inbox_key('user/bob', bad_id, 'mid')
+
+    @pytest.mark.parametrize('bad_id', ['*', '**', 's1/x', '..', '', 'a?b', 'a#b'])
+    def test_session_inbox_key_rejects_non_literal_session_id(self, bad_id: str) -> None:
+        with pytest.raises(ValueError):
+            session_inbox_key('mesh', bad_id, 'mid')
+
+    @pytest.mark.parametrize('bad_id', ['*', 'a/b', ''])
+    def test_ack_key_rejects_non_literal_ids(self, bad_id: str) -> None:
+        with pytest.raises(ValueError):
+            ack_key('mesh', bad_id, 'sess')
+        with pytest.raises(ValueError):
+            ack_key('mesh', 'mid', bad_id)
+
+    @pytest.mark.parametrize(
+        'bad_scope',
+        ['', '*', '**', 'team', 'team/', 'team/a/b', 'team/..', 'user/*', 'mesh/x', 'other/x', '../mesh', 'team/a?b'],
+    )
+    def test_inbox_and_ack_keys_reject_malformed_scope(self, bad_scope: str) -> None:
+        with pytest.raises(ValueError):
+            session_inbox_key(bad_scope, 'sess', 'mid')
+        with pytest.raises(ValueError):
+            agent_inbox_key(bad_scope, 'agent', 'mid')
+        with pytest.raises(ValueError):
+            ack_key(bad_scope, 'mid', 'sess')
+
+    def test_ordinary_ids_are_accepted(self) -> None:
+        key = agent_inbox_key('team/kioku-mesh', 'alice@mbp', 'mid')
+        assert key == 'msg/team/kioku-mesh/inbox/agent/alice@mbp/mid'
+        key = session_inbox_key('user/hwata', '20260101T000000Z-abcd1234', 'mid')
+        assert key == 'msg/user/hwata/inbox/session/20260101T000000Z-abcd1234/mid'

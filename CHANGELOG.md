@@ -173,6 +173,7 @@ ADR-0030.
 
 - Hardened input handling in the messaging delivery adapter.
 - Tightened docker-compose defaults.
+- Hardened messaging input handling.
 
 ### Fixed
 
