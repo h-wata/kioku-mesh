@@ -434,11 +434,13 @@ class TestMissingCreatedAt:
         with pytest.raises(ValueError, match='created_at'):
             Message.from_json(json.dumps(raw))
 
-    def test_from_json_rejects_missing_created_at_without_expiry(self) -> None:
+    @pytest.mark.parametrize('ttl_sec', [None, 3600])
+    def test_from_json_rejects_missing_created_at_without_expiry(self, ttl_sec: int | None) -> None:
+        """No expires_at: rejected whether or not ttl_sec is set (ttl needs created_at)."""
         raw = json.loads(Message(sender_id='s', scope='mesh', payload={}, body='x').to_json())
         del raw['created_at']
         raw['expires_at'] = None
-        raw['ttl_sec'] = None
+        raw['ttl_sec'] = ttl_sec
         with pytest.raises(ValueError, match='created_at'):
             Message.from_json(json.dumps(raw))
 
