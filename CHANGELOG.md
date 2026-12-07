@@ -14,6 +14,10 @@ ADR-0030.
 
 ## [Unreleased]
 
+### Fixed
+
+- `MessageMemoryBridge.promote` が `save_observation` の保存失敗（文字列の戻り値）を成功扱いにして promoted 済みにしていたのを、`RuntimeError` を送出し再 promote 可能なままにするよう修正 (#355 B-B04)
+
 ## [1.3.0] - 2026-12-07
 
 > **このリリースは後方非互換の変更を含む (minor bump だが安全な更新ではない)。**
