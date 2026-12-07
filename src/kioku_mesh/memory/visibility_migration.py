@@ -243,6 +243,21 @@ def _get_key_payload(session: Any, key: str) -> str | None:
         return None
 
 
+def _new_key_matches_old(old_key: str, new_key: str, obs_id: str) -> bool:
+    """Return True when ``new_key`` is canonical and keeps ``old_key``'s identity.
+
+    The new key is built from payload fields. A ``/`` in one of them changes the
+    segment count, and a payload identity that differs from the old key moves the
+    record to a different key. Either way the old key is deleted afterwards and
+    the record drops out of index / rebuild / gc, so both are refused here.
+    """
+    if obs_id_from_key(new_key) != obs_id:
+        return False
+    # Canonical keys end with four identity segments then the obs id.
+    old_identity = old_key.split('/')[-5:-1]
+    return all(old_identity) and old_identity == new_key.split('/')[-5:-1]
+
+
 def build_migration_plan(
     records: list[RawLegacyRecord],
     target: MigrationTarget,
@@ -283,6 +298,14 @@ def build_migration_plan(
             obs.scope_id = target.scope_id
             new_key = obs.key_expr
             new_payload = obs.to_json()
+            if not _new_key_matches_old(record.key, new_key, obs_id):
+                log.warning(
+                    'build_migration_plan: skip obs whose new key is not canonical or differs in identity: %s -> %s',
+                    record.key,
+                    new_key,
+                )
+                plan.skipped.append(record.key)
+                continue
 
         else:  # tomb
             if len(parts) != 7:
@@ -304,6 +327,14 @@ def build_migration_plan(
                 obs_id,
             )
             new_payload = record.payload
+            if not _new_key_matches_old(record.key, new_key, obs_id):
+                log.warning(
+                    'build_migration_plan: skip tomb whose new key is not canonical or differs in identity: %s -> %s',
+                    record.key,
+                    new_key,
+                )
+                plan.skipped.append(record.key)
+                continue
 
         existing = _get_key_payload(session, new_key)
         if existing is not None:
