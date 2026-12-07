@@ -20,6 +20,7 @@ ADR-0030.
 - MCP tool の引数検証と応答の不整合 5 件を直した (Closes #354)。`check_messages` は tz なしの `since_iso` を UTC とみなし、TypeError で落ちなくなった (B-B02)。`get_memory_status` の `this_session_saves` は選択中の backend で数える (B-B03)。`save_observation` の `ttl_sec` は 0..10 年の範囲外ならエラー文字列を返す (B-B07)。`search_memory` / `recall_context` は不正な `since_iso` を `invalid since_iso` として返す (B-B08)。`delete_memory` は削除済み id に tombstone を再 put せず already deleted と返す (B-B09)
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
+- local index: 検索経路を 5 点直した (A-B13/B14/B15/B18/B19, #348)。3 文字未満の語は `payload_json` 全体ではなく content / subject / summary / tags / project だけに当てる。LIKE 経路の大文字小文字は `casefold` で揃え、非 ASCII の短い語も当たる。cursor と FTS 語の併用で `ambiguous column name` になり LIKE に落ちていた問題を直した。`include_deleted=True` で 3 文字以上の語が削除済みにも当たる。`limit<=0` は全モードで 1 として扱う。 cursor 指定時は FTS 経路でも `created_at DESC, observation_id DESC` 順にし、query + cursor のページングが行を取りこぼさないようにした。
 - pending queue の drain で、put が retryable 以外の例外を投げると、送れていない行を malformed と
   みなして削除していた。deserialize できない行だけを削除し、put 側の例外では行を残して次回の drain で
   再送する (A-B09, Refs #349)
