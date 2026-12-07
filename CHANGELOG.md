@@ -17,8 +17,8 @@ ADR-0030.
 ## [1.3.0] - 2026-12-07
 
 > **このリリースは後方非互換の変更を含む (minor bump だが安全な更新ではない)。**
-> observation / tombstone の保存は、
-> 稼働中の local zenohd に書き込み先 scope の storage が実在することを毎回確認し、
+> observation / tombstone の保存は、稼働中の local zenohd に書き込み先 scope の
+> storage が実在することを毎回確認し、
 > 確認できなければ拒否するようになった (fail-closed)。**zenohd が停止している間は
 > ローカルにも記録が残らない**。従来は SQLite への upsert と pending_puts への
 > enqueue で受理されていたため、利用者から見た挙動変化は大きい。既存 host は
