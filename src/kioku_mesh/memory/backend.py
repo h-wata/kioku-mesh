@@ -64,6 +64,8 @@ class MemoryBackend(Protocol):
 
     def find_observation_by_id(self, observation_id: str) -> Observation | None: ...
 
+    def is_tombstoned(self, observation_id: str) -> bool: ...
+
     def find_supersede_candidates(self, obs: Observation) -> list[Observation]: ...
 
     def physical_delete_observation(self, observation_id: str) -> tuple[bool, bool]: ...
@@ -151,6 +153,13 @@ class LocalBackend:
 
     def find_observation_by_id(self, observation_id: str) -> Observation | None:
         return self._idx.find_by_id(observation_id, include_deleted=True)
+
+    def is_tombstoned(self, observation_id: str) -> bool:
+        # Known to the index but hidden from the live view => tombstoned (or shadowed).
+        return (
+            self._idx.find_by_id(observation_id, include_deleted=True) is not None
+            and self._idx.find_by_id(observation_id) is None
+        )
 
     def find_supersede_candidates(self, obs: Observation) -> list[Observation]:
         from .supersede import find_candidates_in_index
@@ -321,6 +330,16 @@ class ZenohBackend:
         from . import store
 
         return store.find_observation_by_id(observation_id)
+
+    def is_tombstoned(self, observation_id: str) -> bool:
+        from . import store
+
+        idx = store.get_index()
+        if idx.disabled:
+            return False
+        return (
+            idx.find_by_id(observation_id, include_deleted=True) is not None and idx.find_by_id(observation_id) is None
+        )
 
     def find_supersede_candidates(self, obs: Observation) -> list[Observation]:
         from . import store

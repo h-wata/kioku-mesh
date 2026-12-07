@@ -130,6 +130,26 @@ class TestCheckMessages:
         ids = [m['msg_id'] for m in result['messages']]
         assert msg.msg_id in ids
 
+    def test_naive_since_iso_is_read_as_utc(self, tmp_path: Path) -> None:
+        """B-B02: a tz-less since_iso is read as UTC instead of raising TypeError."""
+        _reset_index(tmp_path)
+        msg = _make_msg(session_id='fixed-sess')
+        mock_session = MagicMock()
+        mock_session.get.return_value = [_make_reply(msg)]
+
+        with (
+            patch('kioku_mesh.mcp_server._get_zenoh_session', return_value=mock_session),
+            patch('kioku_mesh.mcp_server.get_session_id', return_value='fixed-sess'),
+            patch('kioku_mesh.mcp_server.state_dir', return_value=tmp_path),
+        ):
+            past = self._call(since_iso='2000-01-01')
+            past_time = self._call(since_iso='2000-01-01T00:00:00')
+            future = self._call(since_iso='2999-01-01')
+
+        assert msg.msg_id in [m['msg_id'] for m in past['messages']]
+        assert msg.msg_id in [m['msg_id'] for m in past_time['messages']]
+        assert future['messages'] == []
+
     def test_scope_id_not_in_returned_messages(self, tmp_path: Path) -> None:
         """The returned message objects must not contain raw user_id/team_id."""
         _reset_index(tmp_path)
