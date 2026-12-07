@@ -263,6 +263,9 @@ def _scan_obs_by_pc_id(
             payload = json.loads(ok.payload.to_string())
         except (json.JSONDecodeError, ValueError):
             continue
+        if not isinstance(payload, dict):
+            log.warning('skip non-object obs payload under %s (got %s)', ok.key_expr, type(payload).__name__)
+            continue
         if payload.get('pc_id') != pc_id:
             continue
         sid = payload.get('session_id', '')
@@ -466,6 +469,7 @@ def collect_gc_candidates(
         raise ValueError(f'retention_days must be >= 0, got {retention_days}')
     if now is None:
         now = datetime.now(timezone.utc)
+    now = now.astimezone(timezone.utc)
     now_iso = now.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
     cutoff_iso = (now - timedelta(days=retention_days)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
@@ -599,8 +603,10 @@ def _purge_tomb_within_tier(store: ModuleType, tomb_key: str, tomb: Tombstone) -
     if live_tiers and tomb_tier not in live_tiers:
         log.warning('skip tomb whose tier matches none of the live entries: %s', tomb_key)
         return False
-    delete_key(tomb_key)
+    # Delete the obs before the tomb: if the obs delete fails the tomb must
+    # stay, or the logically deleted obs would resurrect (#372).
     delete_key(mirror_to_obs_key(tomb_key))
+    delete_key(tomb_key)
     if len(live_tiers) > 1:
         idx = store.get_index()
         if idx.known_tier(tomb.observation_id) == tomb_tier:
@@ -668,6 +674,7 @@ def gc_expired_tombstones(
         raise ValueError(f'retention_days must be >= 0, got {retention_days}')
     if now is None:
         now = datetime.now(timezone.utc)
+    now = now.astimezone(timezone.utc)
     cutoff = now - timedelta(days=retention_days)
     cutoff_iso = cutoff.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
@@ -754,6 +761,7 @@ def gc_expired_shadows(
         raise ValueError(f'retention_days must be >= 0, got {retention_days}')
     if now is None:
         now = datetime.now(timezone.utc)
+    now = now.astimezone(timezone.utc)
     cutoff = now - timedelta(days=retention_days)
     cutoff_iso = cutoff.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
