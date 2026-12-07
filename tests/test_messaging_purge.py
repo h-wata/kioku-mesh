@@ -370,3 +370,66 @@ class TestPurgeExpiredMessagesTool:
             result = self._call()
 
         assert 'purge failed' in result
+
+
+# ---------------------------------------------------------------------------
+# B-B24 / B-B25 (Refs #361)
+# ---------------------------------------------------------------------------
+
+
+class TestTtlOnlyPurge:
+    def _ttl_msg(self, ttl_sec: int, created_at: datetime) -> Message:
+        return Message(
+            sender_id='s',
+            scope='mesh',
+            payload={},
+            body='x',
+            created_at=created_at,
+            expires_at=None,
+            ttl_sec=ttl_sec,
+        )
+
+    def test_ttl_only_message_is_purged_after_deadline(self, tmp_path: Path) -> None:
+        index = LocalMessageIndex(tmp_path / 'inbox.db')
+        msg = self._ttl_msg(10, _utc_now())
+        index.register_or_classify(msg, 'sess')
+        assert index.purge_expired(now=_future(60)) == 1
+        assert index.find_scope(msg.msg_id, 'sess') is None
+
+    def test_ttl_only_message_kept_before_deadline(self, tmp_path: Path) -> None:
+        index = LocalMessageIndex(tmp_path / 'inbox.db')
+        msg = self._ttl_msg(900, _utc_now())
+        index.register_or_classify(msg, 'sess')
+        assert index.purge_expired(now=_future(60)) == 0
+        assert index.find_scope(msg.msg_id, 'sess') == 'mesh'
+
+    def test_expires_at_takes_precedence_over_ttl(self, tmp_path: Path) -> None:
+        index = LocalMessageIndex(tmp_path / 'inbox.db')
+        msg = self._ttl_msg(10, _utc_now())
+        msg.expires_at = _future(900)
+        index.register_or_classify(msg, 'sess')
+        assert index.purge_expired(now=_future(60)) == 0
+
+    def test_legacy_db_without_ttl_column_is_migrated(self, tmp_path: Path) -> None:
+        import sqlite3
+
+        db = tmp_path / 'inbox.db'
+        LocalMessageIndex(db)
+        conn = sqlite3.connect(db)
+        conn.execute('ALTER TABLE messages DROP COLUMN ttl_sec')
+        conn.execute('DELETE FROM messaging_schema_version')
+        conn.execute('INSERT INTO messaging_schema_version (version) VALUES (4)')
+        conn.commit()
+        conn.close()
+        index = LocalMessageIndex(db)
+        msg = self._ttl_msg(10, _utc_now())
+        index.register_or_classify(msg, 'sess')
+        assert index.purge_expired(now=_future(60)) == 1
+
+
+class TestMissingCreatedAt:
+    def test_from_json_rejects_missing_created_at(self) -> None:
+        raw = json.loads(Message(sender_id='s', scope='mesh', payload={}, body='x', ttl_sec=1).to_json())
+        del raw['created_at']
+        with pytest.raises(ValueError, match='created_at'):
+            Message.from_json(json.dumps(raw))

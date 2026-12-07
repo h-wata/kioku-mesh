@@ -120,7 +120,13 @@ class Message:
     def from_json(cls, s: str) -> Message:
         """Parse JSON; unknown fields are captured in _extras for forward compatibility."""
         data: dict[str, Any] = json.loads(s)
-        data['created_at'] = _parse_dt(data.get('created_at')) or _utc_now()
+        # created_at is the sender's clock and the base for ttl_sec. Substituting the
+        # receive time would make the value change on every parse (ttl never elapses,
+        # a resend looks like a protocol violation), so a message without it is rejected.
+        created_at = _parse_dt(data.get('created_at'))
+        if created_at is None:
+            raise ValueError('Message.created_at is required')
+        data['created_at'] = created_at
         data['expires_at'] = _parse_dt(data.get('expires_at'))
         schema_fields = {f.name for f in _fields(cls) if f.name != '_extras'}
         kwargs: dict[str, Any] = {k: v for k, v in data.items() if k in schema_fields}

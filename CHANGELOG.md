@@ -16,6 +16,7 @@ ADR-0030.
 
 ### Fixed
 
+- messaging: subject の無いメッセージの promote が ToolError になる問題を、本文の先頭行 (無ければ `msg:<id 先頭>`) から subject を補って直した (B-B06, Refs #355)。`purge_expired` が ttl_sec だけのメッセージを期限切れにしない問題を、`messages.ttl_sec` 列を足して `created_at + ttl_sec` で判定して直した (旧行は ttl_sec が NULL のまま、従来どおり expires_at だけで判定) (B-B24)。`created_at` の無いメッセージは受信時刻で埋めず `from_json` で拒否する (B-B25)。tmux adapter の既定 `scope_allowlist=['user']` が `user/<id>` に一致しない問題を、種別だけの項目が `<種別>/<id>` に一致するようにして直した (B-B26, Closes #361)。
 - purge / gc: `_scan_obs_by_pc_id` が dict でない payload 1 件で全体を落とす問題を直し、その行だけ警告を出して飛ばすようにした (A-B21)。gc の時刻計算が UTC 以外の tz-aware な `now` を UTC として整形していたのを、`astimezone(UTC)` で正規化するようにした (A-B22)。tombstone gc が tomb を先に消すため obs の削除に失敗すると論理削除済みの obs が復活しうる問題を、obs を先に消す順序にして直した (#372, Closes #350)。
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。

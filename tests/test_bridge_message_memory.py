@@ -395,3 +395,37 @@ class TestScopeIdMustMatchLocalConfig:
         assert bridge.promote(_make_msg(scope=scope, promote_hint=True)) is True
         _, kwargs = save_fn.call_args
         assert kwargs['visibility'] == visibility
+
+
+# ---------------------------------------------------------------------------
+# B-B06: subject の無いメッセージの promote (Refs #355)
+# ---------------------------------------------------------------------------
+
+
+class TestPromoteWithoutSubject:
+    def test_subject_falls_back_to_body_first_line(self) -> None:
+        bridge, save_fn = _make_bridge()
+        msg = _make_msg(body='first line of body\nsecond line', promote_hint=True)
+        assert bridge.promote(msg) is True
+        assert save_fn.call_args.kwargs['subject'] == 'first line of body'
+
+    def test_long_first_line_is_truncated(self) -> None:
+        bridge, save_fn = _make_bridge()
+        msg = _make_msg(body='x' * 500, promote_hint=True)
+        bridge.promote(msg)
+        subject = save_fn.call_args.kwargs['subject']
+        assert 0 < len(subject) <= 120
+
+    def test_empty_body_falls_back_to_msg_id_subject(self) -> None:
+        bridge, save_fn = _make_bridge()
+        msg = _make_msg(body='', promote_hint=True)
+        msg.payload = {'promote_hint': True}
+        assert bridge.promote(msg) is True
+        assert save_fn.call_args.kwargs['subject'].strip() != ''
+
+    def test_explicit_subject_is_kept(self) -> None:
+        bridge, save_fn = _make_bridge()
+        msg = _make_msg(body='body text', promote_hint=True)
+        msg.payload['subject'] = 'given subject'
+        bridge.promote(msg)
+        assert save_fn.call_args.kwargs['subject'] == 'given subject'

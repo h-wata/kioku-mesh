@@ -204,3 +204,28 @@ class TestSanitizeBody:
     )
     def test_ordinary_text_unchanged(self, text: str) -> None:
         assert _adapter_module._sanitize_body(text) == text
+
+
+class TestDefaultScopeAllowlist:
+    """B-B26: the default allowlist must match real ``user/<id>`` scopes (Refs #361)."""
+
+    def _default_cfg(self) -> MessagingTmuxAdapterConfig:
+        return MessagingTmuxAdapterConfig(enabled=True, pane_allowlist=[_PANE], sender_allowlist=[_SENDER])
+
+    def test_default_allows_user_scope_with_id(self) -> None:
+        with patch('kioku_mesh.messaging.tmux_adapter._inject_to_pane', return_value=True) as inj:
+            assert try_inject(_msg(scope='user/bob'), _PANE, self._default_cfg()) is True
+        inj.assert_called_once()
+
+    @pytest.mark.parametrize('scope', ['mesh', 'team/x', 'users/bob', 'user/', 'userx'])
+    def test_default_still_blocks_other_scopes(self, scope: str) -> None:
+        with patch('kioku_mesh.messaging.tmux_adapter._inject_to_pane', return_value=True) as inj:
+            assert try_inject(_msg(scope=scope), _PANE, self._default_cfg()) is False
+        inj.assert_not_called()
+
+    def test_explicit_exact_entry_still_matches(self) -> None:
+        cfg = self._default_cfg()
+        cfg.scope_allowlist = ['team/kioku-mesh']
+        with patch('kioku_mesh.messaging.tmux_adapter._inject_to_pane', return_value=True):
+            assert try_inject(_msg(scope='team/kioku-mesh'), _PANE, cfg) is True
+            assert try_inject(_msg(scope='team/other'), _PANE, cfg) is False
