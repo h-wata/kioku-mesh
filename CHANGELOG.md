@@ -18,6 +18,8 @@ ADR-0030.
 
 - purge / gc: `_scan_obs_by_pc_id` が dict でない payload 1 件で全体を落とす問題を直し、その行だけ警告を出して飛ばすようにした (A-B21)。gc の時刻計算が UTC 以外の tz-aware な `now` を UTC として整形していたのを、`astimezone(UTC)` で正規化するようにした (A-B22)。tombstone gc が tomb を先に消すため obs の削除に失敗すると論理削除済みの obs が復活しうる問題を、obs を先に消す順序にして直した (#372, Closes #350)。
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
+- scope migration: `read_manifest` / `replay_manifest` が entry の payload を sha256 と照合せず、改ざん・破損した payload を mesh に PUT できた問題を直し、不一致や base64 として読めない payload は拒否するようにした (A-B23, #352)。
+- visibility migration: `build_migration_plan` が新 key の canonical 性と旧 key との identity (agent_family / client_id / pc_id / session_id / obs_id) の一致を検証せず、index / rebuild / gc から見えなくなる移行をしうる問題を直し、不一致は skipped にするようにした (A-B24, #352)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
 - pending queue の drain で、put が retryable 以外の例外を投げると、送れていない行を malformed と
   みなして削除していた。deserialize できない行だけを削除し、put 側の例外では行を残して次回の drain で

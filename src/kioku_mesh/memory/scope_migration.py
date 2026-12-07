@@ -35,6 +35,7 @@ easy to undo by accident:
 from __future__ import annotations
 
 import base64
+import binascii
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -93,6 +94,23 @@ class ManifestEntry:
     @property
     def payload(self) -> bytes:
         return base64.b64decode(self.payload_b64)
+
+    def verify_payload(self) -> None:
+        """Raise unless the payload decodes and hashes to ``sha256``.
+
+        :attr:`Manifest.digest` binds kind/key/sha256 but not the payload, so
+        without this a hand-edited or damaged ``payload_b64`` would be PUT
+        under a key whose recorded hash it does not match.
+        """
+        try:
+            payload = self.payload
+        except (binascii.Error, ValueError) as e:
+            raise ScopeMigrationError(f'manifest entry {self.key} has an undecodable payload: {e}') from e
+        actual = hashlib.sha256(payload).hexdigest()
+        if actual != self.sha256:
+            raise ScopeMigrationError(
+                f'manifest entry {self.key} payload sha256 {actual} does not match recorded sha256 {self.sha256}'
+            )
 
 
 @dataclass(frozen=True)
@@ -293,6 +311,8 @@ def read_manifest(path: Path) -> Manifest:
         raise ScopeMigrationError(
             f'manifest {path} is corrupt: stored digest {stored} does not match its entries ({manifest.digest})'
         )
+    for entry in manifest.entries:
+        entry.verify_payload()
     return manifest
 
 
@@ -386,6 +406,8 @@ def replay_manifest(
     failure, so a resumed run redoes at most one batch. Re-PUT is idempotent
     (same key, same payload bytes), so redoing a batch is harmless.
     """
+    for entry in manifest.entries:
+        entry.verify_payload()
     if checkpoint_path.exists():
         checkpoint = load_bound_checkpoint(checkpoint_path, manifest)
     else:
