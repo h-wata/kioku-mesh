@@ -14,8 +14,10 @@ ADR-0030.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-07
+
 > **このリリースは後方非互換の変更を含む (minor bump だが安全な更新ではない)。**
-> 次のリリースは 1.3.0 (minor) を予定している。observation / tombstone の保存は、
+> observation / tombstone の保存は、
 > 稼働中の local zenohd に書き込み先 scope の storage が実在することを毎回確認し、
 > 確認できなければ拒否するようになった (fail-closed)。**zenohd が停止している間は
 > ローカルにも記録が残らない**。従来は SQLite への upsert と pending_puts への
@@ -177,6 +179,8 @@ ADR-0030.
 - `tls install` / `tls enroll` の入力処理を整えた。
 - 設定値・環境変数・identity 入力の検証を強化した。
 - messaging の inbox DB と recovery backup を所有者のみ (0600) で作成するようにした。`tls sign` は署名前に SAN を表示し、ワイルドカードや `--allow-san` 外の名前を拒否する。
+- Check tier on replicated entries.
+- Tightened input handling for index updates.
 
 ### Fixed
 
@@ -234,11 +238,6 @@ ADR-0030.
 - `tests/test_messaging_presence.py::test_no_config_no_scopes` がホストの
   `~/.config/kioku-mesh/config.yaml` に `user_id` が設定済みの環境で必ず失敗して
   いた問題を修正した。`XDG_CONFIG_HOME` を一時ディレクトリに隔離するようにした。
-
-### Security
-
-- Check tier on replicated entries.
-- Tightened input handling for index updates.
 
 ### Upgrade notes for v1.3
 
