@@ -31,7 +31,7 @@ description=None
   action=_StoreAction opts=['--session-id'] dest=session_id nargs=None const=None default='' choices=None required=False metavar=None type=None help=None
   action=_StoreAction opts=['-p', '--project'] dest=project nargs=None const=None default='' choices=None required=False metavar=None type=None help=None
   action=_StoreAction opts=['--since'] dest=since nargs=None const=None default='' choices=None required=False metavar=None type=None help='limit to ISO8601 timestamp and later'
-  action=_StoreAction opts=['-n', '--limit'] dest=limit nargs=None const=None default=50 choices=None required=False metavar=None type=int help='max results (default: 50)'
+  action=_StoreAction opts=['-n', '--limit'] dest=limit nargs=None const=None default=50 choices=None required=False metavar=None type=_positive_int help='max results (default: 50)'
   action=_StoreAction opts=['--format'] dest=format nargs=None const=None default='text' choices=['text', 'markdown', 'json'] required=False metavar=None type=None help='output format (default: text)'
   action=_StoreAction opts=['--search-mode'] dest=search_mode nargs=None const=None default='and' choices=['and', 'or', 'and_or'] required=False metavar=None type=None help='search mode: and (default) / or / and_or'
 ### kioku-mesh delete

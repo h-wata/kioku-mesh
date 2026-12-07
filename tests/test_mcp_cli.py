@@ -981,3 +981,12 @@ def test_save_lint_no_warning_normal_save_via_subprocess(mesh_scope_zenohd: Any)
     msg = asyncio.run(_go())
     data = _json.loads(msg)
     assert data['warnings'] == []
+
+
+@pytest.mark.parametrize('value', ['0', '-1'])
+def test_cli_search_rejects_non_positive_limit(value: str, capsys: pytest.CaptureFixture) -> None:
+    # B-B39: -n 0 / -n -1 must be rejected, not silently clamped.
+    with pytest.raises(SystemExit) as exc:
+        cli_main(['search', 'x', '-n', value])
+    assert exc.value.code != 0
+    assert 'positive' in capsys.readouterr().err.lower()
