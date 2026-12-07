@@ -1037,3 +1037,21 @@ def test_install_symlinked_destination_leaves_other_untouched(xdg: Path, tmp_pat
         tls.install(new_cert, ca_pem, force=True)
     assert (other.read_bytes(), other.stat().st_ino) == before
     assert victim.read_bytes() == ca_pem
+
+
+def test_atomic_write_does_not_follow_a_stale_tmp_symlink(tmp_path: Path) -> None:
+    victim = tmp_path / 'victim.txt'
+    victim.write_text('precious')
+    target = tmp_path / 'peer.key'
+    (tmp_path / f'.peer.key.{os.getpid()}.tmp').symlink_to(victim)  # planted where our tmp would go
+    tls._write_secret(target, b'KEY')
+    assert victim.read_text() == 'precious'
+    assert target.read_bytes() == b'KEY'
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['peer.key', 'victim.txt']
+
+
+def test_atomic_write_public_file_is_0644_even_under_strict_umask(tmp_path: Path, restore_umask: None) -> None:
+    os.umask(0o077)  # create-time mode narrows to 0600; fchmod must widen it back
+    target = tmp_path / 'peer.crt'
+    tls._write_public(target, b'CERT')
+    assert _mode(target) == 0o644
