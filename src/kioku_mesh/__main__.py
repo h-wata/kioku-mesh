@@ -3223,6 +3223,17 @@ def _register_mesh_commands(sub: _SubParsers) -> None:
     p_mesh_join.set_defaults(func=_cmd_mesh_join)
 
 
+def _tls_days(value: str) -> int:
+    """Validate the argparse ``type`` for ``tls --days``: an integer in ``1..tls_module.MAX_DAYS``."""
+    try:
+        days = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'invalid int value: {value!r}') from None
+    if not 1 <= days <= tls_module.MAX_DAYS:
+        raise argparse.ArgumentTypeError(f'must be between 1 and {tls_module.MAX_DAYS} (got {days})')
+    return days
+
+
 def _register_tls_commands(sub: _SubParsers) -> None:
     """Register the tls command group."""
     p_tls = sub.add_parser(
@@ -3254,7 +3265,7 @@ def _register_tls_commands(sub: _SubParsers) -> None:
     p_tls_initca.add_argument('--name', default='kioku-mesh-ca', help='CA common name (default: kioku-mesh-ca)')
     p_tls_initca.add_argument(
         '--days',
-        type=int,
+        type=_tls_days,
         default=tls_module.DEFAULT_CA_DAYS,
         help=f'CA validity in days (default: {tls_module.DEFAULT_CA_DAYS})',
     )
@@ -3288,7 +3299,7 @@ def _register_tls_commands(sub: _SubParsers) -> None:
     p_tls_sign.add_argument('-o', '--out', default='', help='write the signed cert bundle to a file instead of stdout')
     p_tls_sign.add_argument(
         '--days',
-        type=int,
+        type=_tls_days,
         default=tls_module.DEFAULT_CERT_DAYS,
         help=f'certificate validity in days (default: {tls_module.DEFAULT_CERT_DAYS})',
     )
@@ -3336,7 +3347,7 @@ def _register_tls_commands(sub: _SubParsers) -> None:
     p_tls_enroll.add_argument('--cn', default='', help='certificate common name (default: first --san)')
     p_tls_enroll.add_argument(
         '--days',
-        type=int,
+        type=_tls_days,
         default=tls_module.DEFAULT_CERT_DAYS,
         help=f'certificate validity in days (default: {tls_module.DEFAULT_CERT_DAYS})',
     )

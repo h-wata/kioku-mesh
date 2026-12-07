@@ -835,3 +835,86 @@ def test_cli_sign_allow_san_rejects_other_names(xdg: Path, tmp_path: Path, capsy
         cli_main(['tls', 'sign', str(csr), '-o', str(out), '--allow-san', '10.0.0.1', '--allow-san', 'hub.corp']) == 0
     )
     assert out.exists()
+
+
+# -- B-B12: leaf validity is capped by the CA / expired certs are refused -------
+
+
+def test_sign_caps_leaf_not_after_at_ca_not_after(xdg: Path) -> None:
+    tls.create_ca(days=30)
+    _key, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    cert = x509.load_pem_x509_certificate(tls.sign_csr(csr_pem, days=825))
+    ca = x509.load_pem_x509_certificate(tls.ca_cert_path().read_bytes())
+    assert cert.not_valid_after_utc <= ca.not_valid_after_utc
+
+
+def test_sign_refuses_when_ca_is_expired(xdg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tls.create_ca(days=30)
+    _key, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    real_now = tls._utcnow()
+    monkeypatch.setattr(tls, '_utcnow', lambda: real_now + tls.timedelta(days=60))
+    with pytest.raises(ValueError, match='expired'):
+        tls.sign_csr(csr_pem)
+
+
+def test_install_rejects_expired_cert(xdg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tls.create_ca()
+    _key, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    real_now = tls._utcnow()
+    monkeypatch.setattr(tls, '_utcnow', lambda: real_now - tls.timedelta(days=100))
+    cert_pem = tls.sign_csr(csr_pem, days=1)
+    monkeypatch.setattr(tls, '_utcnow', lambda: real_now)
+    with pytest.raises(ValueError, match='expired'):
+        tls.install(cert_pem, tls.ca_cert_path().read_bytes(), force=True)
+    assert not tls.peer_cert_path().exists()
+
+
+# -- B-B20: --days range is validated at the CLI --------------------------------
+
+
+@pytest.mark.parametrize('sub', [['init-ca'], ['sign'], ['enroll', 'user@hub', '--san', '10.0.0.5']])
+@pytest.mark.parametrize('days', ['10000000', '-5', '0', 'abc'])
+def test_cli_days_out_of_range_is_a_one_line_error(
+    xdg: Path, capsys: pytest.CaptureFixture[str], sub: list[str], days: str
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli_main(['tls', *sub, '--days', days])
+    assert exc.value.code != 0
+    err = capsys.readouterr().err
+    assert 'Traceback' not in err
+    assert '--days' in err
+
+
+# -- N-4: refuse to write through symlinks ---------------------------------------
+
+
+@pytest.mark.parametrize('name', ['peer.key', 'peer.csr'])
+def test_write_peer_material_refuses_symlink_target(xdg: Path, tmp_path: Path, name: str) -> None:
+    xdg.mkdir(parents=True)
+    victim = tmp_path / 'victim.txt'
+    victim.write_text('precious')
+    (xdg / name).symlink_to(victim)
+    with pytest.raises(ValueError, match='symlink'):
+        tls.write_peer_material(b'KEY', b'CSR')
+    assert victim.read_text() == 'precious'
+
+
+def test_install_refuses_symlinked_cert_destination(xdg: Path, tmp_path: Path) -> None:
+    tls.create_ca()
+    _key, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    cert_pem = tls.sign_csr(csr_pem)
+    victim = tmp_path / 'victim.txt'
+    victim.write_text('precious')
+    tls.peer_cert_path().symlink_to(victim)
+    with pytest.raises(ValueError, match='symlink'):
+        tls.install(cert_pem, tls.ca_cert_path().read_bytes())
+    assert victim.read_text() == 'precious'
+
+
+def test_regular_file_overwrite_keeps_0600_and_leaves_no_tmp(xdg: Path) -> None:
+    tls.generate_key_and_csr(['10.0.0.5'])
+    tls.peer_key_path().chmod(0o644)  # pre-existing loose perms get tightened
+    tls.generate_key_and_csr(['10.0.0.6'])
+    assert _mode(tls.peer_key_path()) == 0o600
+    assert _mode(tls.peer_csr_path()) == 0o644
+    assert sorted(p.name for p in xdg.iterdir()) == ['peer.csr', 'peer.key']

@@ -49,6 +49,8 @@ from .paths import resolve_app_dir
 # bound by it but it is a sane, well-trodden default for leaf certs.
 DEFAULT_CA_DAYS = 3650
 DEFAULT_CERT_DAYS = 825
+# Upper bound for --days (100 years): far beyond any sane lifetime, well below datetime overflow.
+MAX_DAYS = 36500
 
 # Elliptic-curve keys (P-256) over RSA: smaller files, faster handshakes, and
 # fully supported by zenoh's rustls-based TLS stack. No tunable knob here on
@@ -93,28 +95,49 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _write_secret(path: Path, data: bytes) -> None:
-    """Write a private key with 0600 perms, created atomically-ish.
+def _check_days(days: int) -> None:
+    if not 1 <= days <= MAX_DAYS:
+        raise ValueError(f'days must be between 1 and {MAX_DAYS}, got {days}')
 
-    The mode is set on open (not chmod after) so the key is never briefly
-    world-readable between create and chmod.
+
+def _atomic_write(path: Path, data: bytes, mode: int) -> None:
+    """Write ``data`` to ``path`` via tmp file + ``os.replace`` with ``mode`` perms.
+
+    Refuses when ``path`` is a symlink: a planted link (``peer.key -> ~/.ssh/...``)
+    would otherwise make us overwrite whatever it points at. The tmp file is
+    created ``O_EXCL | O_NOFOLLOW`` with the final mode, so a secret is never
+    briefly world-readable and a half-written file never replaces a good one.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if path.is_symlink():
+        raise ValueError(f'refusing to write {path}: it is a symlink (remove it and retry)')
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
-    # Re-assert mode in case the file pre-existed with looser perms (O_CREAT
-    # does not lower the mode of an existing file).
-    os.chmod(path, 0o600)
+        fd = os.open(str(tmp), flags, mode)
+    except FileExistsError:  # stale tmp from a crashed run; it is ours (pid-scoped), replace it
+        tmp.unlink()
+        fd = os.open(str(tmp), flags, mode)
+    try:
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, mode)  # umask may have narrowed the mode on create
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _write_secret(path: Path, data: bytes) -> None:
+    """Write a private key with 0600 perms (atomic, symlink-refusing)."""
+    _atomic_write(path, data, 0o600)
 
 
 def _write_public(path: Path, data: bytes) -> None:
-    """Write a cert / CSR (non-secret) with ordinary 0644 perms."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    os.chmod(path, 0o644)
+    """Write a cert / CSR (non-secret) with ordinary 0644 perms (atomic, symlink-refusing)."""
+    _atomic_write(path, data, 0o644)
 
 
 def _build_san(values: list[str]) -> x509.SubjectAlternativeName:
@@ -150,6 +173,7 @@ def create_ca(common_name: str = 'kioku-mesh-ca', days: int = DEFAULT_CA_DAYS) -
     The CA can sign peer certs (``key_cert_sign``) but is explicitly not usable
     as a TLS endpoint itself (``basic_constraints`` CA:TRUE, no EKU).
     """
+    _check_days(days)
     key = ec.generate_private_key(_CURVE)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
     now = _utcnow()
@@ -293,6 +317,7 @@ def sign_csr(
     cert is valid for both ``serverAuth`` and ``clientAuth`` because every zenoh
     peer both listens (server) and dials (client) over the same identity.
     """
+    _check_days(days)
     csr = x509.load_pem_x509_csr(csr_pem)
     if not csr.is_signature_valid:
         raise ValueError('CSR signature is invalid (corrupt or tampered request)')
@@ -308,6 +333,11 @@ def sign_csr(
     check_sans(_san_strings(san_ext), allow_sans, allow_wildcard)
 
     now = _utcnow()
+    ca_not_after = ca_cert.not_valid_after_utc
+    if now >= ca_not_after:
+        raise ValueError(f'the CA certificate expired on {ca_not_after:%Y-%m-%d}; create a new CA before signing')
+    # A leaf must not outlive its issuer: cap at the CA's notAfter.
+    not_after = min(now + timedelta(days=days), ca_not_after)
     cert = (
         x509.CertificateBuilder()
         .subject_name(csr.subject)
@@ -315,7 +345,7 @@ def sign_csr(
         .public_key(csr.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(minutes=5))
-        .not_valid_after(now + timedelta(days=days))
+        .not_valid_after(not_after)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(san_ext, critical=False)
         .add_extension(
@@ -443,6 +473,11 @@ def install(cert_pem: bytes, ca_pem: bytes, force: bool = False) -> None:
     cert = x509.load_pem_x509_certificate(cert_pem)
     ca_cert = load_single_ca(ca_pem)
     _verify_issued_by(cert, ca_cert)
+    if cert.not_valid_after_utc <= _utcnow():
+        raise ValueError(
+            f'signed certificate expired on {cert.not_valid_after_utc:%Y-%m-%d}; '
+            'ask the CA host to sign a fresh one (--force does not override this)'
+        )
     check_ca_replacement(ca_pem, force)
     # The cert must also match the private key that stays on this host. A cert
     # minted from another peer's CSR is still validly CA-signed, so the check

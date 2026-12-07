@@ -16,6 +16,9 @@ ADR-0030.
 
 ### Fixed
 
+- tls: `tls sign` が発行する leaf 証明書の notAfter を CA の notAfter で切るようにした。CA が期限切れなら署名を拒否する。`tls install` は期限切れの証明書を拒否する (`--force` でも通さない) (B-B12, Refs #359)
+- tls: `--days` が範囲外 (0、負値、36500 超) のとき、argparse 段階で 1 行エラーにして Traceback を出さないようにした (B-B20, Closes #359)
+- tls: 秘密鍵・CSR・証明書の書き込み先が symlink なら拒否し、tmp ファイル + `os.replace` で原子的に書くようにした。鍵は 0600 のまま (N-4)
 - purge / gc: `_scan_obs_by_pc_id` が dict でない payload 1 件で全体を落とす問題を直し、その行だけ警告を出して飛ばすようにした (A-B21)。gc の時刻計算が UTC 以外の tz-aware な `now` を UTC として整形していたのを、`astimezone(UTC)` で正規化するようにした (A-B22)。tombstone gc が tomb を先に消すため obs の削除に失敗すると論理削除済みの obs が復活しうる問題を、obs を先に消す順序にして直した (#372, Closes #350)。
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
