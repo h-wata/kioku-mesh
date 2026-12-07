@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import re
 import tomllib
+from typing import Callable
 
 import pytest
 
@@ -828,3 +829,25 @@ def test_check_index_realignment_is_a_separate_check_from_the_subscriber() -> No
     assert 'check_index_realignment' in order
     assert 'check_index_subscriber' in order
     assert order.index('check_index_realignment') == order.index('check_index_subscriber') + 1
+
+
+# -- B-B32: one raising check must not abort the whole run ----------------------
+
+
+def test_run_all_checks_reports_a_raising_check_as_fail_and_continues(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _ok(n: str) -> Callable[[], CheckResult]:
+        return lambda: CheckResult(name=n.removeprefix('check_'), status=CheckStatus.PASS, summary='stub')
+
+    for name in doctor._CHECK_ORDER:
+        monkeypatch.setattr(doctor, name, _ok(name))
+
+    def _boom() -> CheckResult:
+        raise PermissionError(13, 'Permission denied')
+
+    monkeypatch.setattr(doctor, 'check_state_dir_hardlinks', _boom)
+    results = doctor.run_all_checks()
+    assert [r.name for r in results][-1] == 'identity'
+    assert len(results) == len(doctor._CHECK_ORDER)
+    crashed = next(r for r in results if r.name == 'state_dir_hardlinks')
+    assert crashed.status is CheckStatus.FAIL
+    assert 'PermissionError' in crashed.summary

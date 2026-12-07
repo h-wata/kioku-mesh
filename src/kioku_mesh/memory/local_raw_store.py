@@ -12,12 +12,18 @@ import sqlite3
 import threading
 from typing import Iterator
 
+from ..core.identity import ensure_owner_only_file
 from ..core.models import Observation
 from ..core.models import Tombstone
 
 log = logging.getLogger(__name__)
 
 RAW_SCHEMA_VERSION = 1
+
+
+class RawSchemaTooNewError(RuntimeError):
+    """raw.db was written by a newer schema version than this build supports."""
+
 
 _SCHEMA_SQL = """\
 CREATE TABLE IF NOT EXISTS raw_schema_version (
@@ -41,15 +47,24 @@ CREATE TABLE IF NOT EXISTS local_tomb (
 
 
 def _open_raw_conn(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_owner_only_file(path)
     conn = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA synchronous=NORMAL')
     conn.execute('PRAGMA busy_timeout=5000')
     conn.executescript(_SCHEMA_SQL)
-    conn.execute('DELETE FROM raw_schema_version')
-    conn.execute('INSERT INTO raw_schema_version(version) VALUES (?)', (RAW_SCHEMA_VERSION,))
-    conn.commit()
+    row = conn.execute('SELECT MAX(version) FROM raw_schema_version').fetchone()
+    stored = row[0] if row else None
+    if stored is None:
+        conn.execute('INSERT INTO raw_schema_version(version) VALUES (?)', (RAW_SCHEMA_VERSION,))
+        conn.commit()
+    elif stored > RAW_SCHEMA_VERSION:
+        conn.close()
+        raise RawSchemaTooNewError(
+            f'{path} has raw_schema_version {stored}, newer than the supported {RAW_SCHEMA_VERSION}; '
+            'upgrade kioku-mesh instead of opening it with this version'
+        )
     return conn
 
 

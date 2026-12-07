@@ -16,13 +16,21 @@ ADR-0030.
 
 ### Fixed
 
+- storage render / raw store: `payload_scope_counts` が壊れた JSON 1 行で空の結果を返す問題を、その行だけ飛ばすことで直した (A-B04)。DB パスの `#` / `?` を URI エスケープして、そうしたパスでも数えられるようにした (A-B05)。`LocalRawStore` が raw.db を開くたびに `raw_schema_version` を現行値で上書きしていたのを、既存値が無いときだけ書くようにし、現行より新しい版なら `RawSchemaTooNewError` で開くのを拒否するようにした (A-B12, Closes #351)。
+- keyspace: `mirror_to_tomb_key` / `mirror_to_obs_key` が scope_id `obs` / `tomb` のとき誤った key を返す問題を、marker の位置で置換して直した (A-B25)。`validate_scope_slug` が末尾の改行を許していたのを `fullmatch` にして拒否する (A-B27, Closes #353)。
+- doctor: チェックが 1 つ例外を出すと全体がトレースバックで終わる問題を直し、そのチェックを FAIL として報告して残りを続けるようにした (B-B32, Closes #357)。`check_identity` が `CLAUDE_CONFIG_DIR` を無視して `~/.claude.json` を見ていた問題を、installer と同じ解決関数で直し、読めない / 壊れた config は PASS でなく WARN にした (B-B33, Closes #357)。
+- hooks: `scripts/hooks/session-start.sh` が配布されていない `mesh-mem` コマンドを呼んで exit 127 で終わる問題を、現行の `kioku-mesh` に直した (B-B34, Closes #358)。
 - messaging (PR #380 review): `created_at` の無いメッセージは、`expires_at` があれば受理して期限判定する (受信時刻で `created_at` を補う)。`expires_at` も無い場合は従来どおり `from_json` で拒否する。拒否一律だと期限切れの `created_at` 無しメッセージが purge で「不正」として残り続けるため (B-B25 の回帰、B1)。tmux adapter の種別だけの allowlist 項目 (`user`) が一致する id を 1 セグメントに絞り、`user/../x`・`user//`・`user/a/b`・`user/bob/` には一致しないようにした (N1)。promote が補う subject から C0/C1 制御文字 (ANSI エスケープの ESC を含む) と DEL を除いた (N3)。
 - messaging の挙動変更 (許可の拡大, N2): 種別だけの `scope_allowlist` 項目の照合を `<種別>/<id>` にも広げたため、`scope_allowlist=['team']` のように明示設定していた場合も `team/<id>` に一致するようになった。
 
 - messaging: subject の無いメッセージの promote が ToolError になる問題を、本文の先頭行 (無ければ `msg:<id 先頭>`) から subject を補って直した (B-B06, Refs #355)。`purge_expired` が ttl_sec だけのメッセージを期限切れにしない問題を、`messages.ttl_sec` 列を足して `created_at + ttl_sec` で判定して直した (旧行は ttl_sec が NULL のまま、従来どおり expires_at だけで判定) (B-B24)。`created_at` の無いメッセージは受信時刻で埋めず `from_json` で拒否する (B-B25)。tmux adapter の既定 `scope_allowlist=['user']` が `user/<id>` に一致しない問題を、種別だけの項目が `<種別>/<id>` に一致するようにして直した (B-B26, Closes #361)。
 - purge / gc: `_scan_obs_by_pc_id` が dict でない payload 1 件で全体を落とす問題を直し、その行だけ警告を出して飛ばすようにした (A-B21)。gc の時刻計算が UTC 以外の tz-aware な `now` を UTC として整形していたのを、`astimezone(UTC)` で正規化するようにした (A-B22)。tombstone gc が tomb を先に消すため obs の削除に失敗すると論理削除済みの obs が復活しうる問題を、obs を先に消す順序にして直した (#372, Closes #350)。
+- MCP tool の引数検証と応答の不整合 5 件を直した (Closes #354)。`check_messages` は tz なしの `since_iso` を UTC とみなし、TypeError で落ちなくなった (B-B02)。`get_memory_status` の `this_session_saves` は選択中の backend で数える (B-B03)。`save_observation` の `ttl_sec` は 0..10 年の範囲外ならエラー文字列を返す (B-B07)。`search_memory` / `recall_context` は不正な `since_iso` を `invalid since_iso` として返す (B-B08)。`delete_memory` は削除済み id に tombstone を再 put せず already deleted と返す (B-B09)
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
+- scope migration: `read_manifest` / `replay_manifest` が entry の payload を sha256 と照合せず、改ざん・破損した payload を mesh に PUT できた問題を直し、不一致や base64 として読めない payload は拒否するようにした (A-B23, #352)。
+- visibility migration: `build_migration_plan` が新 key の canonical 性と旧 key との identity (agent_family / client_id / pc_id / session_id / obs_id) の一致を検証せず、index / rebuild / gc から見えなくなる移行をしうる問題を直し、不一致は skipped にするようにした (A-B24, #352)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
+- local index: 検索経路を 5 点直した (A-B13/B14/B15/B18/B19, #348)。3 文字未満の語は `payload_json` 全体ではなく content / subject / summary / tags / project だけに当てる。LIKE 経路の大文字小文字は `casefold` で揃え、非 ASCII の短い語も当たる。cursor と FTS 語の併用で `ambiguous column name` になり LIKE に落ちていた問題を直した。`include_deleted=True` で 3 文字以上の語が削除済みにも当たる。`limit<=0` は全モードで 1 として扱う。 cursor 指定時は FTS 経路でも `created_at DESC, observation_id DESC` 順にし、query + cursor のページングが行を取りこぼさないようにした。
 - pending queue の drain で、put が retryable 以外の例外を投げると、送れていない行を malformed と
   みなして削除していた。deserialize できない行だけを削除し、put 側の例外では行を残して次回の drain で
   再送する (A-B09, Refs #349)
@@ -34,6 +42,10 @@ ADR-0030.
   (A-B08, Refs #349)
 - `execute_bulk_purge` は obs の削除に失敗した match では対応する tomb を消さないようにした。従来は obs が残ったまま tomb だけ消え、論理削除済みの obs が復活しうる状態になっていた (#350 A-B20)
 - `MessageMemoryBridge.promote` が `save_observation` の保存失敗（文字列の戻り値）を成功扱いにして promoted 済みにしていたのを、`RuntimeError` を送出し再 promote 可能なままにするよう修正 (#355 B-B04)
+- pending queue が上限 1000 件を超えて最古の行を捨てるとき、捨てた件数と種類 (observation / tombstone) を WARNING に出すようにした。
+  削除が伝わらなくなる tombstone は observation より後に捨てる (A-B10, Refs #349)
+- state dir を 0700、pending_puts.db / local raw.db を 0600 にした。既存の緩い dir / DB は open 時に締める。
+  local index.db は別 PR の対象で未対応 (A-B11, Refs #349)
 
 ## [1.3.0] - 2026-12-07
 
