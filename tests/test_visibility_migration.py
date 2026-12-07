@@ -339,6 +339,62 @@ def test_build_plan_tomb_maps_key() -> None:
 
 
 # ---------------------------------------------------------------------------
+# build_migration_plan — new key must be canonical and match the old key (A-B24)
+# ---------------------------------------------------------------------------
+
+
+def _plan_for(record: RawLegacyRecord) -> MigrationPlan:
+    target = MigrationTarget(visibility='mesh', scope_id='', display='mesh')
+    with patch('kioku_mesh.memory.visibility_migration._get_key_payload', return_value=None):
+        return build_migration_plan([record], target, MagicMock())
+
+
+def _obs_record(**overrides: str) -> RawLegacyRecord:
+    obs = _make_obs()
+    for name, value in overrides.items():
+        setattr(obs, name, value)
+    return RawLegacyRecord(kind='obs', key=_LEGACY_OBS_KEY, payload=obs.to_json())
+
+
+@pytest.mark.parametrize(
+    'field',
+    ['agent_family', 'client_id', 'pc_id', 'session_id'],
+)
+def test_build_plan_skips_obs_whose_payload_identity_differs_from_old_key(field: str) -> None:
+    plan = _plan_for(_obs_record(**{field: 'OTHER'}))
+
+    assert plan.items == []
+    assert plan.skipped == [_LEGACY_OBS_KEY]
+
+
+@pytest.mark.parametrize('field', ['agent_family', 'client_id', 'pc_id', 'session_id'])
+def test_build_plan_skips_obs_whose_identity_has_a_slash(field: str) -> None:
+    """A '/' adds a segment, so the new key is not canonical (obs_id_from_key is None)."""
+    plan = _plan_for(_obs_record(**{field: 'a/b'}))
+
+    assert plan.items == []
+    assert plan.skipped == [_LEGACY_OBS_KEY]
+
+
+def test_build_plan_skips_obs_with_empty_identity_segment() -> None:
+    key = f'mem/obs/{_AGENT}/{_CLIENT}//{_SESSION}/{_OBS_ID}'
+    obs = _make_obs()
+    obs.pc_id = ''
+    plan = _plan_for(RawLegacyRecord(kind='obs', key=key, payload=obs.to_json()))
+
+    assert plan.items == []
+    assert plan.skipped == [key]
+
+
+def test_build_plan_skips_tomb_with_empty_identity_segment() -> None:
+    key = f'mem/tomb/{_AGENT}//{_PC}/{_SESSION}/{_OBS_ID}'
+    plan = _plan_for(RawLegacyRecord(kind='tomb', key=key, payload='{}'))
+
+    assert plan.items == []
+    assert plan.skipped == [key]
+
+
+# ---------------------------------------------------------------------------
 # Idempotency / conflict detection
 # ---------------------------------------------------------------------------
 

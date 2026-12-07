@@ -51,6 +51,7 @@ from .messaging.local_index import INGRESS_EXPIRED_ON_ARRIVAL
 from .messaging.local_index import IngressResult
 from .messaging.local_index import LocalMessageIndex
 from .messaging.models import is_expired
+from .messaging.models import MAX_TTL_SEC
 from .messaging.models import Message
 from .messaging.purge import purge_expired_msgs
 from .models import Observation
@@ -60,7 +61,6 @@ from .store import disable_realignment
 from .store import enable_realignment
 from .store import get_index
 from .store import MAX_SEARCH
-from .store import search_observations
 from .store import start_pending_drain_background
 from .store import stop_pending_drain_background
 
@@ -489,9 +489,11 @@ def save_observation(
                 'each parameter as its own argument. If the markup is intentional prose, '
                 'reword it (e.g. describe the tag instead of quoting it verbatim).'
             )
+    if isinstance(ttl_sec, bool) or not 0 <= ttl_sec <= MAX_TTL_SEC:
+        return f'ttl_sec must be an integer in 0..{MAX_TTL_SEC} (0 = no expiry); got {ttl_sec!r}'
     try:
         resolved_expires_at = resolve_expires_at(expires_at=expires_at, ttl_sec=ttl_sec)
-    except ValueError as e:
+    except (ValueError, OverflowError) as e:
         return str(e)
     try:
         effective_visibility, scope_id = resolve_write_visibility(visibility)
@@ -671,6 +673,17 @@ def _cap_entries(entries: list[str], max_bytes: int, prefix: str = '') -> tuple[
     return _cut_utf8(body, max_bytes), len(included)
 
 
+def _since_iso_error(since_iso: str) -> str | None:
+    """Return an error string when ``since_iso`` is set but not ISO 8601, else ``None``."""
+    if not since_iso:
+        return None
+    try:
+        datetime.fromisoformat(since_iso.replace('Z', '+00:00'))
+    except ValueError:
+        return f'invalid since_iso: {since_iso!r} (expected ISO 8601)'
+    return None
+
+
 @mcp.tool()
 def search_memory(
     query: str = '',
@@ -742,6 +755,8 @@ def search_memory(
     # a retry with a different search_mode — inherits the expanded filter
     # instead of re-deriving it per call site (PR #288 review B3).
     project = expand_project_aliases(project)  # type: ignore[assignment]
+    if (since_error := _since_iso_error(since_iso)) is not None:
+        return since_error
     results = get_backend().search_observations(
         query=query,
         agent_family=agent_family,
@@ -1141,6 +1156,8 @@ def recall_context(
     # Issue #278: same single expansion point as ``search_memory``. The raw
     # input is kept for the filters summary below so the caller can see both
     # what they asked for and what it matched.
+    if (since_error := _since_iso_error(since_iso)) is not None:
+        return since_error
     project_filter = expand_project_aliases(project)
     hits_obs = idx.search(
         query=query,
@@ -1198,7 +1215,10 @@ def delete_memory(observation_id: str, reason: str = '') -> str:
     obs = get_backend().find_observation_by_id(observation_id)
     if obs is None:
         return f'observation_id {observation_id} not found.'
-    get_backend().put_tombstone(obs, reason=reason)
+    backend = get_backend()
+    if backend.is_tombstoned(observation_id):
+        return f'observation_id {observation_id} is already deleted.'
+    backend.put_tombstone(obs, reason=reason)
     return f'deleted (tombstone): {observation_id}'
 
 
@@ -1374,7 +1394,7 @@ def get_memory_status() -> str:
         # Per-session save count is sourced from the store, not process-local
         # counters, so it survives MCP server restarts (#158 Codex review).
         try:
-            session_obs = search_observations(session_id=session_id, limit=MAX_SEARCH)
+            session_obs = backend.search_observations(session_id=session_id, limit=MAX_SEARCH)
         except Exception:  # noqa: BLE001 — diagnostics must not break get_memory_status
             session_obs = []
         this_session_saves = len(session_obs)
@@ -1608,6 +1628,9 @@ def check_messages(  # noqa: C901, PLR0912, PLR0915
     if since_iso:
         try:
             since_dt = datetime.fromisoformat(since_iso.replace('Z', '+00:00'))
+            if since_dt.tzinfo is None:
+                # A tz-less bound is read as UTC, like resolve_expires_at does.
+                since_dt = since_dt.replace(tzinfo=timezone.utc)
         except ValueError:
             return json.dumps({'error': f'invalid since_iso: {since_iso!r}'})
 
