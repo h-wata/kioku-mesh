@@ -958,6 +958,36 @@ def _rebuild_fts_from_obs_index(conn: sqlite3.Connection) -> None:
     )
 
 
+def _is_indexable(obs: Observation) -> bool:
+    """Return True when ``obs`` has the field types the index binds and FTS-joins.
+
+    ``Observation.from_json`` does not validate types, so a malformed payload
+    can reach the bulk rebuild paths and abort the whole transaction on a
+    single bad row (A-B06). Such rows are skipped instead.
+    """
+    str_or_none = (str, type(None))
+    return (
+        isinstance(obs.observation_id, str)
+        and isinstance(obs.project, str)
+        and isinstance(obs.created_at, str)
+        and isinstance(obs.memory_type, str)
+        and isinstance(obs.importance, int)
+        and not isinstance(obs.importance, bool)
+        and isinstance(obs.subject, str_or_none)
+        and isinstance(obs.summary, str_or_none)
+        and isinstance(obs.expires_at, str_or_none)
+        and isinstance(obs.content, str)
+        and (obs.tags is None or (isinstance(obs.tags, list) and all(isinstance(t, str) for t in obs.tags)))
+    )
+
+
+def _filter_indexable(obs_list: list[Observation]) -> list[Observation]:
+    kept = [o for o in obs_list if _is_indexable(o)]
+    if len(kept) != len(obs_list):
+        log.warning('skipping %d type-invalid observation(s) during index rebuild', len(obs_list) - len(kept))
+    return kept
+
+
 class LocalIndex:
     """SQLite-backed sidecar index. Thread-safe via a single lock per instance.
 
@@ -1106,6 +1136,17 @@ class LocalIndex:
                 except sqlite3.Error as rollback_err:
                     log.warning('LocalIndex.upsert rollback failed for %s: %s', obs.observation_id, rollback_err)
                 log.warning('LocalIndex.upsert failed for %s: %s', obs.observation_id, e)
+            except Exception:
+                # A-B07: a malformed peer payload can raise a non-sqlite error
+                # (e.g. TypeError from ``' '.join(obs.tags)``) after the UPSERT
+                # already opened the implicit transaction. Roll back so no
+                # uncommitted half-write stays on the shared connection, then
+                # let the caller see the original error.
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error as rollback_err:
+                    log.warning('LocalIndex.upsert rollback failed for %s: %s', obs.observation_id, rollback_err)
+                raise
 
     def mark_deleted(self, observation_id: str, deleted_at: str) -> None:
         """Stamp ``deleted_at`` on the row matching ``observation_id``.
@@ -1769,6 +1810,7 @@ class LocalIndex:
         mark_missing_shadowed=False (raw.db path): such rows are physically
         deleted because raw.db is the SoT and their absence means they are gone.
         """
+        obs_list = _filter_indexable(obs_list)
         added = 0
         marked_deleted = 0
         shadowed = 0
@@ -2030,6 +2072,7 @@ class LocalIndex:
         duration_ms: int,
     ) -> None:
         """Apply a completed scan and its success metadata in one transaction."""
+        obs_list = _filter_indexable(obs_list)
         with self._lock:
             if self._conn is None:  # closed concurrently
                 return

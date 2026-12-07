@@ -4167,3 +4167,38 @@ def test_r5_backfill_does_not_create_cycle(tmp_path: Path) -> None:
         assert links.count(None) >= 1
     finally:
         idx.close()
+
+
+def test_upsert_typeerror_rolls_back_and_leaves_no_open_transaction(tmp_path: Path) -> None:
+    """A-B07: a non-sqlite error mid-upsert must not strand an open transaction."""
+    idx = LocalIndex.connect(str(tmp_path / 'ab07.db'))
+    try:
+        bad = _mk_obs('torn')
+        bad.tags = 5  # type: ignore[assignment]  # peer payload with a malformed tags field
+        try:
+            idx.upsert(bad)
+        except TypeError:
+            pass
+        assert idx._conn is not None
+        assert not idx._conn.in_transaction
+        assert idx._conn.execute(
+            'SELECT COUNT(*) FROM obs_index WHERE observation_id = ?', (bad.observation_id,)
+        ).fetchone() == (0,)
+    finally:
+        idx.close()
+
+
+def test_rebuild_skips_type_invalid_obs_and_indexes_the_rest(tmp_path: Path) -> None:
+    """A-B06: one type-invalid obs must not fail the whole rebuild."""
+    idx = LocalIndex.connect(str(tmp_path / 'ab06.db'))
+    try:
+        good = _mk_obs('good one')
+        bad = _mk_obs('bad one')
+        bad.subject = ['a']  # type: ignore[assignment]
+        stats = idx.rebuild_from_raw_records(iter([good, bad]), iter([]))
+        assert stats.added == 1
+        assert idx._conn is not None
+        ids = {r[0] for r in idx._conn.execute('SELECT observation_id FROM obs_index').fetchall()}
+        assert ids == {good.observation_id}
+    finally:
+        idx.close()

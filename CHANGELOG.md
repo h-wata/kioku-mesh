@@ -14,6 +14,11 @@ ADR-0030.
 
 ## [Unreleased]
 
+### Fixed
+
+- local index: `rebuild` が型不正の observation を 1 件含むだけで全体失敗する問題を直し、その行だけ飛ばすようにした (A-B06, #348)。
+- local index: `upsert` が `TypeError` 等の sqlite 以外の例外で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した (A-B07, #348)。
+
 ## [1.3.0] - 2026-12-07
 
 > **このリリースは後方非互換の変更を含む (minor bump だが安全な更新ではない)。**
