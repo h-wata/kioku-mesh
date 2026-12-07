@@ -159,8 +159,34 @@ def state_dir(*, create: bool = True) -> pathlib.Path:
 
         d = pathlib.Path(platformdirs.user_data_dir(APP_DIR, appauthor=False))
     if create:
-        d.mkdir(parents=True, exist_ok=True)
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # The state dir holds memory bodies; tighten a pre-existing loose dir
+        # (created under a permissive umask). Best-effort: chmod is a no-op /
+        # may fail on Windows or foreign-owned dirs, which must not be fatal.
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
     return d
+
+
+def ensure_owner_only_file(path: pathlib.Path | str) -> None:
+    """Create ``path`` if missing with mode 0600 and tighten an existing file.
+
+    SQLite derives the ``-wal`` / ``-shm`` sidecar modes from the main DB file,
+    so calling this before ``sqlite3.connect`` covers them too. Symlinks are
+    refused (``O_NOFOLLOW``) rather than chmod-ed through. chmod failures
+    (e.g. Windows) are not fatal.
+    """
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (OSError, AttributeError):
+            pass
+    finally:
+        os.close(fd)
 
 
 def get_pc_id() -> str:

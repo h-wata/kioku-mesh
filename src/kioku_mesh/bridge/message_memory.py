@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import timezone
 import json
+import re
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from kioku_mesh.core import config as _config
@@ -148,6 +149,24 @@ def _visibility_for_scope(scope: str) -> str:
     return kind
 
 
+_SUBJECT_MAX_CHARS = 120
+# C0 / DEL / C1 control characters (includes ESC, so ANSI sequences lose their introducer).
+_CONTROL_CHARS_RE = re.compile('[\x00-\x1f\x7f-\x9f]')
+
+
+def _fallback_subject(msg: Any, content: str) -> str:
+    """Derive a non-empty subject when the message carries none.
+
+    save_observation rejects an empty subject, so use the first non-blank line of
+    the content (truncated), or ``msg:<id prefix>`` when there is no content.
+    """
+    for line in str(content).splitlines():
+        line = _CONTROL_CHARS_RE.sub('', line).strip()
+        if line:
+            return line[:_SUBJECT_MAX_CHARS]
+    return f'msg:{str(msg.msg_id)[:8]}'
+
+
 def _is_save_success(result: Any) -> bool:
     """Return True if a ``save_fn`` result is a successful save_observation response."""
     if not isinstance(result, str):
@@ -207,6 +226,8 @@ class MessageMemoryBridge:
             subject = msg.payload.get('subject', '')
         if not subject and isinstance(getattr(msg, 'body', None), dict):
             subject = msg.body.get('subject', '')
+        if not isinstance(subject, str) or not subject.strip():
+            subject = _fallback_subject(msg, content)
 
         importance = _importance_from_message(msg)
         references = _build_references(msg)
