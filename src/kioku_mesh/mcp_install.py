@@ -235,11 +235,13 @@ def install_claude_code(
 
     # Best-effort dedupe: if ``plan.name`` is already listed we either refuse
     # or remove-then-add for an idempotent --force replace. The `claude mcp
-    # list` output is line-oriented "<name>: <command>" so a substring match
-    # against ``plan.name + ':'`` is good enough — exact tokenization isn't
-    # needed.
+    # list` output is line-oriented "<name>: <command>", so a line must start
+    # with ``plan.name + ':'`` — a substring match would also hit e.g.
+    # ``foo-kioku:``.
     list_result = runner([claude, 'mcp', 'list'])
-    if list_result.returncode == 0 and f'{plan.name}:' in list_result.stdout:
+    if list_result.returncode == 0 and any(
+        line.startswith(f'{plan.name}:') for line in list_result.stdout.splitlines()
+    ):
         if not force:
             return f'error: {plan.name!r} is already registered with Claude Code. Use --force to overwrite.'
         # The remove step has to succeed before we re-add; if Claude refuses

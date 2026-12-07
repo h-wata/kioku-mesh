@@ -24,6 +24,9 @@ ADR-0030.
 - messaging の挙動変更 (許可の拡大, N2): 種別だけの `scope_allowlist` 項目の照合を `<種別>/<id>` にも広げたため、`scope_allowlist=['team']` のように明示設定していた場合も `team/<id>` に一致するようになった。
 
 - messaging: subject の無いメッセージの promote が ToolError になる問題を、本文の先頭行 (無ければ `msg:<id 先頭>`) から subject を補って直した (B-B06, Refs #355)。`purge_expired` が ttl_sec だけのメッセージを期限切れにしない問題を、`messages.ttl_sec` 列を足して `created_at + ttl_sec` で判定して直した (旧行は ttl_sec が NULL のまま、従来どおり expires_at だけで判定) (B-B24)。`created_at` の無いメッセージは受信時刻で埋めず `from_json` で拒否する (B-B25)。tmux adapter の既定 `scope_allowlist=['user']` が `user/<id>` に一致しない問題を、種別だけの項目が `<種別>/<id>` に一致するようにして直した (B-B26, Closes #361)。
+- zenohd install: バイナリの上書きを同一ディレクトリの tmp + fsync + `os.replace` に変え、実行中の zenohd があっても置換でき、途中失敗で新旧が混ざらないようにした。2 つ目の取得・展開に失敗しても既存ファイルは変わらない (B-B14, #360)
+- zenohd install: アーカイブのディレクトリエントリから 0 バイトファイルを作らず、期待ファイルが無ければ `FileNotFoundError` にする。`release_urls` は `MAJOR.MINOR.PATCH[-suffix]` 以外の version を URL に埋める前に `ValueError` で拒否する (B-B38, #360)
+- mcp install: `claude mcp list` の登録済み判定を行頭一致にし、`foo-kioku:` のような別名を登録済みと誤認しないようにした (B-B35, #360)
 - purge / gc: `_scan_obs_by_pc_id` が dict でない payload 1 件で全体を落とす問題を直し、その行だけ警告を出して飛ばすようにした (A-B21)。gc の時刻計算が UTC 以外の tz-aware な `now` を UTC として整形していたのを、`astimezone(UTC)` で正規化するようにした (A-B22)。tombstone gc が tomb を先に消すため obs の削除に失敗すると論理削除済みの obs が復活しうる問題を、obs を先に消す順序にして直した (#372, Closes #350)。
 - MCP tool の引数検証と応答の不整合 5 件を直した (Closes #354)。`check_messages` は tz なしの `since_iso` を UTC とみなし、TypeError で落ちなくなった (B-B02)。`get_memory_status` の `this_session_saves` は選択中の backend で数える (B-B03)。`save_observation` の `ttl_sec` は 0..10 年の範囲外ならエラー文字列を返す (B-B07)。`search_memory` / `recall_context` は不正な `since_iso` を `invalid since_iso` として返す (B-B08)。`delete_memory` は削除済み id に tombstone を再 put せず already deleted と返す (B-B09)
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
