@@ -284,6 +284,34 @@ def _requeue_failed_rows(keys: list[str]) -> None:
         conn.close()
 
 
+class _DrainAdminCache:
+    """Session wrapper that answers each admin ``get`` once per drain (B1).
+
+    The preflight verdict depends on the key (an overlapping broad storage or a
+    storage that does not cover it refuses only some rows of a scope), so it is
+    decided per row. What is shared is the admin GET: its replies, or the error
+    it raised, are replayed to later rows instead of asking zenohd again.
+    """
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self._gets: dict[str, tuple[list[Any], Exception | None]] = {}
+
+    def get(self, selector: str, **kwargs: Any) -> list[Any]:
+        if selector not in self._gets:
+            try:
+                self._gets[selector] = (list(self._session.get(selector, **kwargs)), None)
+            except Exception as e:  # noqa: BLE001 — replayed to every row, as evaluate_write_key expects
+                self._gets[selector] = ([], e)
+        replies, error = self._gets[selector]
+        if error is not None:
+            raise error
+        return replies
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
 def _replay_pending_row(
     store: ModuleType,
     session: Any,
@@ -295,9 +323,10 @@ def _replay_pending_row(
 ) -> _Outcome:
     """Replay one queued row.
 
-    ``refused_scopes`` holds scope labels already refused during this drain: the
-    verdict is decided per scope, so later rows of the same scope are kept
-    without another admin GET or WARNING (B1).
+    ``session`` caches admin GETs for the drain, so every row is judged on its own
+    key without another admin GET. ``refused_scopes`` holds scope labels already
+    warned about during this drain: a later refused row of the same scope is kept
+    without another WARNING (B1).
     """
     try:
         replayed = _deserialize_pending_put(kind, observation_id, payload_json)
@@ -308,8 +337,6 @@ def _replay_pending_row(
         return 'malformed'
     spec = scope_from_key(key_expr)
     scope_label = spec.label if spec else ''
-    if scope_label in refused_scopes:
-        return 'blocked'
     try:
         preflight_write_key(key_expr, session)
         session.put(key_expr, payload_json)
@@ -319,13 +346,17 @@ def _replay_pending_row(
         # storage_scopes (or whose storage was never rendered) must stay
         # queued — replaying it would publish into a mesh with no storage
         # to hold it and then drop the only record that it is pending.
-        refused_scopes.add(scope_label)
-        log.warning(
-            'pending_puts entry %s blocked by scope preflight, keeping it (and the rest of scope %r) queued: %s',
-            key_expr,
-            scope_label,
-            e,
-        )
+        if scope_label in refused_scopes:
+            log.debug('pending_puts entry %s blocked by scope preflight, keeping it queued: %s', key_expr, e)
+        else:
+            refused_scopes.add(scope_label)
+            log.warning(
+                'pending_puts entry %s blocked by scope preflight, keeping it queued '
+                '(further refused rows of scope %r are not logged this drain): %s',
+                key_expr,
+                scope_label,
+                e,
+            )
         return 'blocked'
     except store._RETRYABLE_EXC as e:  # noqa: SLF001 — store collaborator, see _store()
         store._record_put_result(f'error: {type(e).__name__}')  # noqa: SLF001 — store collaborator, see _store()
@@ -354,8 +385,8 @@ def _drain_pending_puts_once_locked(limit: int | None = None) -> int:
     Best-effort only: failures are logged and leave the remaining rows queued.
     Work is capped per call so the foreground save path does not block on a
     large backlog after transport recovery: at most ``limit`` rows are put or
-    dropped, and rows the scope preflight refuses cost one admin GET and one
-    WARNING per scope (not per row) while never using up that budget (A-B08).
+    dropped, and rows the scope preflight refuses cost one cached admin GET per drain
+    and one WARNING per scope (not per row) while never using up that budget (A-B08).
     The queue itself is bounded by ``_PENDING_PUTS_LIMIT``, so skipping refused
     rows is a bounded local read.
     """
@@ -375,7 +406,7 @@ def _drain_pending_puts_once_locked(limit: int | None = None) -> int:
     put_failed: list[str] = []
     refused_scopes: set[str] = set()
     stopped = False
-    session = store.get_session()
+    session = _DrainAdminCache(store.get_session())
     while rows and not stopped and attempted < limit:
         for key_expr, kind, observation_id, payload_json, queued_at in rows:
             outcome = _replay_pending_row(store, session, refused_scopes, key_expr, kind, observation_id, payload_json)

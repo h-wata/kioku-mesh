@@ -472,6 +472,63 @@ def test_drain_preflight_work_does_not_scale_with_refused_rows(
     assert pending_queue._count_pending_puts() == n_refused
 
 
+def _mesh_observation(agent_family: str) -> Any:
+    from kioku_mesh.models import Observation
+
+    return Observation(
+        content='x',
+        agent_family=agent_family,
+        client_id='cli',
+        pc_id='pc',
+        session_id='sess',
+        visibility='mesh',
+        scope_id='',
+        project='p',
+        memory_type='pattern',
+    )
+
+
+def test_drain_key_dependent_refusal_does_not_block_allowed_row_in_same_scope(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """N6: a refusal decided by the key (partially overlapping broad storage) must not poison its scope."""
+    declare(monkeypatch, ['mesh'])
+    storages = rendered_storages(scope.resolve_storage_scopes())
+    storages['codex_broad'] = storage_body('mem/mesh/obs/codex/**', 'mem/mesh', 'codex_broad')
+    refused = _mesh_observation('codex')  # the broad storage would also receive this key
+    allowed = _mesh_observation('claude')
+    assert not scope.evaluate_write_key(refused.key_expr, FakeSession(storages)).ok
+    assert scope.evaluate_write_key(allowed.key_expr, FakeSession(storages)).ok
+    _enqueue_with_clock(monkeypatch, [refused, allowed])
+
+    session = FakeSession(storages)
+    monkeypatch.setattr(store, 'get_session', lambda: session)
+    monkeypatch.setattr(store, 'get_index', lambda: type('I', (), {'upsert': lambda _s, _o: None})())
+
+    with caplog.at_level('WARNING'):
+        assert pending_queue.drain_pending_puts() == 1
+    assert [k for k, _ in session.puts] == [allowed.key_expr]
+    assert pending_queue._count_pending_puts() == 1  # only the refused row is left
+
+
+def test_drain_keyset_tiebreak_reaches_row_sorted_last_among_equal_queued_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N9: rows sharing one queued_at span two read batches; the key_expr tiebreak must not skip any."""
+    declare(monkeypatch, ['mesh', 'team/other'])  # team/aaa rows are refused; team/other rows are allowed
+    monkeypatch.setattr(store, '_now_iso_utc', lambda: '2026-05-17T00:00:00.000000Z')
+    refused = [_observation('team', 'aaa') for _ in range(150)]  # 'mem/team/aaa/...' sorts first
+    allowed = _observation()  # mem/team/other/... sorts last
+    for obs in [*refused, allowed]:
+        pending_queue._enqueue_pending_put('observation', obs.key_expr, obs.observation_id, obs.to_json())
+
+    session = FakeSession(rendered_storages(scope.resolve_storage_scopes()))
+    monkeypatch.setattr(store, 'get_session', lambda: session)
+    monkeypatch.setattr(store, 'get_index', lambda: type('I', (), {'upsert': lambda _s, _o: None})())
+
+    assert pending_queue.drain_pending_puts() == 1
+    assert [k for k, _ in session.puts] == [allowed.key_expr]
+    assert pending_queue._count_pending_puts() == len(refused)
+
+
 def test_drain_respects_limit_with_mixed_refused_and_allowed_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     """N3: 5 refused + 15 allowed with limit 10 -> exactly 10 puts."""
     declare(monkeypatch, ['mesh'])
