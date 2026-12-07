@@ -4687,3 +4687,63 @@ def test_non_positive_limit_is_consistent_across_modes(tmp_path: Path, limit: in
         assert len(set(counts.values())) == 1, counts
     finally:
         idx.close()
+
+
+def _walk_cursor_pages(
+    idx: LocalIndex, *, query: str, mode: str, include_deleted: bool, limit: int = 4
+) -> list[Observation]:
+    """Walk every page of a cursor-paginated query and return all rows in order."""
+    seen: list[Observation] = []
+    until, cursor = '9999', '~'
+    for _ in range(50):
+        page = idx.search(
+            query=query,
+            limit=limit,
+            until_iso=until,
+            cursor_observation_id=cursor,
+            include_deleted=include_deleted,
+            search_mode=mode,
+        )
+        if not page:
+            break
+        seen.extend(page)
+        until, cursor = page[-1].created_at, page[-1].observation_id
+    return seen
+
+
+@pytest.mark.parametrize('include_deleted', [False, True])
+@pytest.mark.parametrize('mode', ['and', 'or', 'and_or'])
+def test_cursor_pagination_with_fts_term_walks_every_row(tmp_path: Path, mode: str, include_deleted: bool) -> None:
+    """Issue #348 B1: cursor + FTS term must page in created_at order, no gaps."""
+    idx = LocalIndex.connect(str(tmp_path / 'b1.db'))
+    try:
+        objs = []
+        for i in range(25):
+            o = _mk_obs(f'hello item {i}')
+            idx.upsert(o)
+            objs.append(o)
+            time.sleep(0.002)
+        for o in objs[::5]:
+            idx.mark_deleted(o.observation_id, '2026-01-01T00:00:00Z')
+        seen = _walk_cursor_pages(idx, query='hello', mode=mode, include_deleted=include_deleted)
+        ids = [o.observation_id for o in seen]
+        expected = 25 if include_deleted else 20
+        assert len(ids) == expected
+        assert len(set(ids)) == expected
+        keys = [(o.created_at, o.observation_id) for o in seen]
+        assert keys == sorted(keys, reverse=True)
+    finally:
+        idx.close()
+
+
+@pytest.mark.parametrize('mode', ['and', 'or', 'and_or'])
+def test_non_ascii_short_term_with_fts_enabled(tmp_path: Path, mode: str) -> None:
+    """N3: a 1-2 char Japanese term goes through LIKE even when FTS is available."""
+    idx = LocalIndex.connect(str(tmp_path / 'ja.db'))
+    try:
+        idx.upsert(_mk_obs('日本語のメモ'))
+        idx.upsert(_mk_obs('unrelated english note'))
+        res = idx.search(query='日本', search_mode=mode)
+        assert [o.content for o in res] == ['日本語のメモ']
+    finally:
+        idx.close()

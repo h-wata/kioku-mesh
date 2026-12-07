@@ -299,7 +299,15 @@ class _QueryPlan:
 
 
 def _plan_query(query: str, *, cursor_observation_id: str, fts_cap: str, include_deleted: bool = False) -> _QueryPlan:
-    """Decide the FTS/LIKE term split and the ranking keys for ``query``."""
+    """Decide the FTS/LIKE term split and the ranking keys for ``query``.
+
+    ``include_deleted=True`` with a query never uses FTS (``obs_fts`` holds
+    live rows only), so every term is a LIKE predicate and results come back
+    in ``created_at`` order with no bm25 relevance ranking. A cursor
+    (``cursor_observation_id``) also forces ``created_at DESC,
+    observation_id DESC`` ordering on the FTS path so the strict-tuple cursor
+    walk never skips rows (Issue #348 B1).
+    """
     # ADR-0021: 3-stage query fallback. Split multi-term queries into
     # AND semantics; trigram cannot match terms shorter than 3 chars, so
     # those terms are added as payload_json LIKE filters.
@@ -331,6 +339,11 @@ def _plan_query(query: str, *, cursor_observation_id: str, fts_cap: str, include
         # importance first, then bm25 relevance as the in-bucket tiebreak.
         fts_and_order = 'importance DESC, rank'
         fts_or_order = '(rank IS NULL), importance DESC, rank'
+    elif cursor_observation_id:
+        # Issue #348 B1: bm25 order would disagree with the
+        # (created_at, observation_id) cursor bound and drop rows.
+        fts_and_order = 'created_at DESC'
+        fts_or_order = 'created_at DESC'
     else:
         fts_and_order = 'rank'
         fts_or_order = '(rank IS NULL), rank'
@@ -1348,6 +1361,12 @@ class LocalIndex:
         reference_prefix: str = '',
     ) -> list[Observation]:
         """SQL-side search returning Observations ordered by created_at DESC.
+
+        Ordering note: a plain query ranks by importance then bm25, but with
+        ``cursor_observation_id`` the order is always ``created_at DESC,
+        observation_id DESC``. ``include_deleted=True`` with a query skips FTS
+        (``obs_fts`` has live rows only), so it is a full LIKE scan ordered by
+        ``created_at`` with no bm25 ranking.
 
         Filters compose with AND. Empty-string filters are skipped (matches
         ``store.search_observations`` semantics). ``query`` runs through a
