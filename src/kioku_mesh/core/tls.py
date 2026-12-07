@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import fnmatch
 import ipaddress
 import json
 import os
@@ -240,11 +241,55 @@ def generate_key_and_csr(sans: list[str], common_name: str | None = None) -> tup
 # -- signing -------------------------------------------------------------------
 
 
-def sign_csr(csr_pem: bytes, days: int = DEFAULT_CERT_DAYS) -> bytes:
+def _san_strings(san_ext: x509.SubjectAlternativeName) -> list[str]:
+    out: list[str] = []
+    for gn in san_ext:
+        if isinstance(gn, x509.DNSName):
+            out.append(gn.value)
+        elif isinstance(gn, x509.IPAddress):
+            out.append(str(gn.value))
+        else:
+            out.append(f'<unsupported:{type(gn).__name__}>')
+    return out
+
+
+def csr_sans(csr_pem: bytes) -> list[str]:
+    """Return the SAN entries a CSR asks for (for showing to the CA operator)."""
+    csr = x509.load_pem_x509_csr(csr_pem)
+    try:
+        return _san_strings(csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value)
+    except x509.ExtensionNotFound:
+        return []
+
+
+def check_sans(sans: list[str], allow_sans: list[str] | None = None, allow_wildcard: bool = False) -> None:
+    """Refuse SANs the CA operator has not allowed; raise ``ValueError`` naming the offenders.
+
+    Wildcards and non-DNS/IP entries are refused unless ``allow_wildcard`` is set
+    (the latter never). When ``allow_sans`` is given, every SAN must also match
+    one of its entries (case-insensitive ``fnmatch`` patterns; IPs compare as text).
+    """
+    bad: list[str] = []
+    for san in sans:
+        if san.startswith('<unsupported:') or ('*' in san and not allow_wildcard):
+            bad.append(f'{san} (wildcard / unsupported name; pass --allow-wildcard to permit wildcards)')
+        elif allow_sans is not None and not any(fnmatch.fnmatchcase(san.lower(), p.lower()) for p in allow_sans):
+            bad.append(f'{san} (not in --allow-san)')
+    if bad:
+        raise ValueError('refusing to sign, SAN not permitted: ' + '; '.join(bad))
+
+
+def sign_csr(
+    csr_pem: bytes,
+    days: int = DEFAULT_CERT_DAYS,
+    allow_sans: list[str] | None = None,
+    allow_wildcard: bool = False,
+) -> bytes:
     """Sign a CSR with the on-disk CA and return the issued certificate PEM.
 
-    The SAN is copied verbatim from the CSR — the requesting peer declares the
-    addresses it will be reached on, and the CA vouches for them. The issued
+    The SAN is copied from the CSR after :func:`check_sans` — the requesting
+    peer declares the addresses it will be reached on, the CA vouches for them,
+    and wildcards / names outside ``allow_sans`` are refused. The issued
     cert is valid for both ``serverAuth`` and ``clientAuth`` because every zenoh
     peer both listens (server) and dials (client) over the same identity.
     """
@@ -260,6 +305,7 @@ def sign_csr(csr_pem: bytes, days: int = DEFAULT_CERT_DAYS) -> bytes:
         raise ValueError(
             'CSR has no SubjectAlternativeName; regenerate it with `kioku-mesh tls request --san ...`'
         ) from e
+    check_sans(_san_strings(san_ext), allow_sans, allow_wildcard)
 
     now = _utcnow()
     cert = (

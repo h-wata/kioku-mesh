@@ -2180,7 +2180,11 @@ def _cmd_tls_sign(args: argparse.Namespace) -> int:
         return 2
     try:
         csr_pem = tls_module.decode_csr_blob(raw)
-        cert_pem = tls_module.sign_csr(csr_pem, days=args.days)
+        sans = tls_module.csr_sans(csr_pem)
+        print(f'CSR requests SAN: {", ".join(sans) or "(none)"}', file=sys.stderr)
+        cert_pem = tls_module.sign_csr(
+            csr_pem, days=args.days, allow_sans=args.allow_san or None, allow_wildcard=args.allow_wildcard
+        )
     except ValueError as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
@@ -2275,7 +2279,9 @@ def _cmd_tls_enroll(args: argparse.Namespace) -> int:
     # shlex.join so a --remote-mesh path with spaces stays a single argument and
     # any shell metacharacters are quoted rather than interpreted by the remote
     # shell the command is handed to.
-    remote_cmd = shlex.join([args.remote_mesh, 'tls', 'sign', '--days', str(args.days)])
+    remote_cmd = shlex.join(
+        [args.remote_mesh, 'tls', 'sign', '--days', str(args.days)] + [x for v in args.san for x in ('--allow-san', v)]
+    )
     ssh_cmd += [args.ca_host, remote_cmd]
     print(f'signing on {args.ca_host} over SSH ...', file=sys.stderr)
     try:
@@ -3286,6 +3292,14 @@ def _register_tls_commands(sub: _SubParsers) -> None:
         default=tls_module.DEFAULT_CERT_DAYS,
         help=f'certificate validity in days (default: {tls_module.DEFAULT_CERT_DAYS})',
     )
+    p_tls_sign.add_argument(
+        '--allow-san',
+        action='append',
+        default=[],
+        metavar='PATTERN',
+        help='only sign if every SAN matches one of these (fnmatch pattern, repeatable)',
+    )
+    p_tls_sign.add_argument('--allow-wildcard', action='store_true', help='permit wildcard SANs (refused by default)')
     p_tls_sign.set_defaults(func=_cmd_tls_sign)
 
     p_tls_install = p_tls_sub.add_parser(

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
 from datetime import timezone
+import os
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -318,12 +319,28 @@ def _migrate(conn: sqlite3.Connection) -> None:
         raise
 
 
+def _ensure_owner_only(path: Path) -> None:
+    """Create ``path`` (if missing) with mode 0600 and tighten it if it already exists.
+
+    The file is created via ``os.open`` with an explicit mode so it is never
+    group/world readable, whatever the umask. SQLite then opens the existing
+    file and derives its journal/WAL sidecar modes from it.
+    """
+    # O_NOFOLLOW: a symlink at ``path`` is refused rather than chmod-ed through.
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
 class LocalMessageIndex:
     """Local SQLite index for ack state and msg_id deduplication."""
 
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _ensure_owner_only(self._db_path)
         with self._connect() as conn:
             conn.executescript(_DDL)
             conn.commit()

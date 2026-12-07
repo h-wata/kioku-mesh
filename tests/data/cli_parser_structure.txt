@@ -202,6 +202,8 @@ description=None
   action=_StoreAction opts=[] dest=csr nargs='?' const=None default=None choices=None required=False metavar=None type=None help='path to a .csr file or saved CSR blob; omit to paste/pipe one on stdin'
   action=_StoreAction opts=['-o', '--out'] dest=out nargs=None const=None default='' choices=None required=False metavar=None type=None help='write the signed cert bundle to a file instead of stdout'
   action=_StoreAction opts=['--days'] dest=days nargs=None const=None default=825 choices=None required=False metavar=None type=int help='certificate validity in days (default: 825)'
+  action=_AppendAction opts=['--allow-san'] dest=allow_san nargs=None const=None default=[] choices=None required=False metavar='PATTERN' type=None help='only sign if every SAN matches one of these (fnmatch pattern, repeatable)'
+  action=_StoreTrueAction opts=['--allow-wildcard'] dest=allow_wildcard nargs=0 const=True default=False choices=None required=False metavar=None type=None help='permit wildcard SANs (refused by default)'
 ### kioku-mesh tls install
 func=_cmd_tls_install
 description=None

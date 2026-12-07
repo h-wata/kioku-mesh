@@ -464,7 +464,7 @@ def test_cli_enroll_quotes_remote_mesh_with_spaces(xdg: Path, monkeypatch: pytes
     rc = cli_main(['tls', 'enroll', 'hub', '--san', '10.0.0.5', '--remote-mesh', '/opt/my tools/kioku-mesh'])
     assert rc == 0
     remote = captured['cmd'][-1]
-    assert remote == "'/opt/my tools/kioku-mesh' tls sign --days 825"
+    assert remote == "'/opt/my tools/kioku-mesh' tls sign --days 825 --allow-san 10.0.0.5"
 
 
 def test_cli_init_ca_refuses_overwrite(xdg: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -755,3 +755,83 @@ def test_cli_enroll_passes_force_through_to_install(
     assert cli_main(['tls', 'enroll', 'user@hub', '--san', '10.0.0.5']) == 0
     assert cli_main(['tls', 'enroll', 'user@hub', '--san', '10.0.0.5', '--force']) == 0
     assert seen == [False, True]
+
+
+# -- SAN review before signing -------------------------------------------------
+
+
+def _csr_with_sans(sans: list[str]) -> bytes:
+    import ipaddress
+
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    names = []
+    for s in sans:
+        try:
+            names.append(x509.IPAddress(ipaddress.ip_address(s)))
+        except ValueError:
+            names.append(x509.DNSName(s))
+    csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'x')]))
+        .add_extension(x509.SubjectAlternativeName(names), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    return csr.public_bytes(serialization.Encoding.PEM)
+
+
+def test_sign_rejects_wildcard_san_by_default(xdg: Path) -> None:
+    tls.create_ca()
+    with pytest.raises(ValueError, match='wildcard'):
+        tls.sign_csr(_csr_with_sans(['hub.corp', '*.evil.example']))
+
+
+def test_sign_allows_wildcard_only_when_explicit(xdg: Path) -> None:
+    tls.create_ca()
+    cert = tls.sign_csr(_csr_with_sans(['*.corp.example']), allow_wildcard=True)
+    assert tls.inspect_cert(cert).sans == ['*.corp.example']
+
+
+def test_sign_rejects_san_outside_allow_list(xdg: Path) -> None:
+    tls.create_ca()
+    csr = _csr_with_sans(['10.0.0.1', 'hub.corp', 'other.example'])
+    with pytest.raises(ValueError, match='other.example'):
+        tls.sign_csr(csr, allow_sans=['10.0.0.1', 'hub.corp'])
+
+
+def test_sign_accepts_sans_inside_allow_list(xdg: Path) -> None:
+    tls.create_ca()
+    csr = _csr_with_sans(['10.0.0.1', 'hub.corp'])
+    cert = tls.sign_csr(csr, allow_sans=['10.0.0.1', '*.corp'])
+    assert set(tls.inspect_cert(cert).sans) == {'10.0.0.1', 'hub.corp'}
+
+
+def test_cli_sign_prints_sans_and_rejects_wildcard(
+    xdg: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_main(['tls', 'init-ca'])
+    capsys.readouterr()
+    csr = tmp_path / 'r.csr'
+    csr.write_bytes(_csr_with_sans(['10.0.0.1', '*.evil.example', 'hub.corp']))
+    out = tmp_path / 'o.crt'
+    assert cli_main(['tls', 'sign', str(csr), '-o', str(out)]) == 2
+    err = capsys.readouterr().err
+    assert '*.evil.example' in err and 'hub.corp' in err and '10.0.0.1' in err
+    assert not out.exists()
+
+
+def test_cli_sign_allow_san_rejects_other_names(xdg: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cli_main(['tls', 'init-ca'])
+    csr = tmp_path / 'r.csr'
+    csr.write_bytes(_csr_with_sans(['10.0.0.1', 'hub.corp']))
+    out = tmp_path / 'o.crt'
+    assert cli_main(['tls', 'sign', str(csr), '-o', str(out), '--allow-san', '10.0.0.1']) == 2
+    assert not out.exists()
+    assert (
+        cli_main(['tls', 'sign', str(csr), '-o', str(out), '--allow-san', '10.0.0.1', '--allow-san', 'hub.corp']) == 0
+    )
+    assert out.exists()

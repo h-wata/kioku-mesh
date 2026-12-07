@@ -29,6 +29,7 @@ from dataclasses import field
 from datetime import datetime
 from datetime import timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -548,7 +549,14 @@ def create_backup(source: str | Path, destination: str | Path) -> None:
     restored is discovered here rather than during an incident.
     """
     destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Create the file owner-only up front; sqlite3 opens the existing file as-is.
+    # O_NOFOLLOW: refuse a symlink destination instead of writing/chmod-ing its target.
+    fd = os.open(destination, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
     src = sqlite3.connect(f'file:{Path(source)}?mode=ro', uri=True)
     try:
         dst = sqlite3.connect(destination)

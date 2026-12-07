@@ -486,15 +486,18 @@ options:
   -o OUT, --out OUT  write the CSR blob to a file instead of stdout
 
 ### kioku-mesh tls sign
-usage: kioku-mesh tls sign [-h] [-o OUT] [--days DAYS] [csr]
+usage: kioku-mesh tls sign [-h] [-o OUT] [--days DAYS] [--allow-san PATTERN] [--allow-wildcard]
+                           [csr]
 
 positional arguments:
-  csr                path to a .csr file or saved CSR blob; omit to paste/pipe one on stdin
+  csr                  path to a .csr file or saved CSR blob; omit to paste/pipe one on stdin
 
 options:
-  -h, --help         show this help message and exit
-  -o OUT, --out OUT  write the signed cert bundle to a file instead of stdout
-  --days DAYS        certificate validity in days (default: 825)
+  -h, --help           show this help message and exit
+  -o OUT, --out OUT    write the signed cert bundle to a file instead of stdout
+  --days DAYS          certificate validity in days (default: 825)
+  --allow-san PATTERN  only sign if every SAN matches one of these (fnmatch pattern, repeatable)
+  --allow-wildcard     permit wildcard SANs (refused by default)
 
 ### kioku-mesh tls install
 usage: kioku-mesh tls install [-h] [--cert CERT] [--ca CA] [--force] [bundle]

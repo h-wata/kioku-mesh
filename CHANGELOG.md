@@ -176,6 +176,7 @@ ADR-0030.
 - Hardened messaging input handling.
 - `tls install` / `tls enroll` の入力処理を整えた。
 - 設定値・環境変数・identity 入力の検証を強化した。
+- messaging の inbox DB と recovery backup を所有者のみ (0600) で作成するようにした。`tls sign` は署名前に SAN を表示し、ワイルドカードや `--allow-san` 外の名前を拒否する。
 
 ### Fixed
 
