@@ -52,17 +52,8 @@ Docker で起動した zenohd を mesh の hub または spoke として使う�
 
 ## セキュリティ注意
 
-デフォルトの `docker-compose.yaml` は port 7447/8000 をすべてのインターフェース (`0.0.0.0`) に公開します。
-ローカル開発・テストのみで使う場合は、外部に公開しないよう ports を制限してください:
-
-```yaml
-# ローカルのみに制限する場合 (docker-compose.yaml を編集)
-ports:
-  - "127.0.0.1:7447:7447"
-  - "127.0.0.1:8000:8000"
-```
-
-mesh peer として LAN に公開する場合は、信頼できるネットワーク内でのみ使用してください
+デフォルトの `docker-compose.yaml` は port 7447 を `127.0.0.1` にのみ公開し、REST plugin (8000) は無効です。
+mesh peer として LAN に公開する場合は ports の bind 先を変更できますが、信頼できるネットワーク内でのみ使用してください
 (ファイアウォールや Tailscale / WireGuard での制限を推奨します)。
 詳細は README の [Multi-Host Mesh](../README.md#multi-host-mesh) のセキュリティ注意を参照してください。
 

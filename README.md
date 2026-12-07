@@ -216,8 +216,8 @@ zenohd -c ~/.config/kioku-mesh/zenohd.json5
 
 If Docker is available, `docker compose up -d` starts zenohd + RocksDB
 without an apt install or touching `src/kioku_mesh/`. Data persists under
-`./data/zenoh/`; the default `docker-compose.yaml` publishes ports on all
-interfaces (`0.0.0.0`) — restrict to `127.0.0.1` or a trusted network.
+`./data/zenoh/`; the default `docker-compose.yaml` publishes 7447 on
+`127.0.0.1` only — widen the bind address only on a trusted network.
 Backups, connecting other peers, and upgrading Zenoh are covered in
 [docs/zenohd-docker.ja.md](docs/zenohd-docker.ja.md).
 

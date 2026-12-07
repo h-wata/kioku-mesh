@@ -169,6 +169,10 @@ ADR-0030.
   見た挙動は不変で、`--help` 出力・引数の dest/default/choices/metavar・
   `set_defaults(func=...)` の対応をゴールデンテストで固定している
 
+### Security
+
+- Tightened docker-compose defaults.
+
 ### Fixed
 
 - `kioku-mesh delete --since` に ISO8601 でない値 (`12h`, `1d` 等) を渡すと、文字列比較で全件が

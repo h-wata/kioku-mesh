@@ -9,12 +9,17 @@
 //   RocksDB の実パス: /var/lib/zenoh/agent_mem (volume mount: ./data/zenoh)
 //
 // listen:
-//   0.0.0.0:7447 — コンテナ内全インターフェース（docker-compose が host 側 7447 に公開）
-//   他 peer と接続する場合は docker-compose.yaml の ports を拡張し connect に追加する。
+//   0.0.0.0:7447 — コンテナ内全インターフェース。docker-compose.yaml は host 側では
+//   127.0.0.1:7447 にだけ公開する（既定では同一ホストからのみ接続できる）。
+//   他 peer と接続する場合は、信頼できるネットワーク内に限り ports の bind 先を
+//   変更し connect に追加する。
 //
-// REST plugin (port 8000):
-//   管理・監視用。docker-compose の ports に "8000:8000" を追加すると host から参照可能。
-//   例: curl http://localhost:8000/mem/obs/**
+// REST plugin:
+//   既定では無効（認証なしで key/value の読み書き・削除ができるため）。
+//   必要な場合のみ plugins に rest: { http_port: "0.0.0.0:8000" } を追加し
+//   （コンテナ内の待受。公開 port の転送先から届くよう loopback にしない）、
+//   docker-compose.yaml の ports に "127.0.0.1:8000:8000" を加える（host 側は loopback のみ
+//   なので外部には出ない）。
 
 {
   mode: "router",
@@ -33,12 +38,6 @@
   },
 
   plugins: {
-    // REST plugin — HTTP 経由で zenoh key/value を参照・更新できる。
-    // ポート 8000 で Listen。他 peer と接続する場合の疎通確認にも使える。
-    rest: {
-      http_port: "8000",
-    },
-
     storage_manager: {
       volumes: {
         rocksdb: {},
