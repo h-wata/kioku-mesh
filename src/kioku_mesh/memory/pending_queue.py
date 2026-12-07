@@ -22,18 +22,23 @@ import logging
 import sqlite3
 import threading
 from types import ModuleType
+from typing import Any, Literal
 
 from ..core.identity import state_dir
 from ..core.models import Observation
 from ..core.models import Tombstone
 from ..core.scope import evaluate_write_key
 from ..core.scope import preflight_write_key
+from ..core.scope import scope_from_key
 from ..core.scope import ScopePreflightError
 
 log = logging.getLogger(__name__)
 
 _PENDING_PUTS_LIMIT = 1000
 _PENDING_DRAIN_BATCH = 10
+# Rows read from SQLite per round trip. Reading is not the budget: only rows
+# actually put or dropped count against ``limit``.
+_PENDING_DRAIN_READ = 100
 _PENDING_DRAIN_JOIN_TIMEOUT = 0.2
 
 # Single-flight lock for drain execution (foreground and background share it).
@@ -219,75 +224,212 @@ def _apply_replayed_put_to_index(replayed: Observation | Tombstone) -> None:
     _store().get_index().mark_deleted(replayed.observation_id, replayed.deleted_at)
 
 
+# A queue position: ``(queued_at, key_expr)``, the order drain reads rows in.
+_QueuePos = tuple[str, str]
+_PendingRow = tuple[str, str, str, str, str]  # key_expr, kind, observation_id, payload_json, queued_at
+
+# Outcomes of replaying one row (see _replay_pending_row).
+_Outcome = Literal['drained', 'malformed', 'blocked', 'put_failed', 'stop']
+
+
+def _load_pending_batch(conn: sqlite3.Connection, limit: int, after: _QueuePos | None) -> list[_PendingRow]:
+    """Load up to ``limit`` oldest queued rows that sort strictly after ``after``."""
+    where = 'WHERE (queued_at, key_expr) > (?, ?)' if after else ''
+    params: tuple[Any, ...] = (*(after or ()), limit)
+    return conn.execute(
+        f"""
+        SELECT key_expr, kind, observation_id, payload_json, queued_at
+        FROM pending_puts
+        {where}
+        ORDER BY queued_at ASC, key_expr ASC
+        LIMIT ?
+        """,  # noqa: S608 — fixed fragments only, no user data interpolated
+        params,
+    ).fetchall()
+
+
+def _load_pending_batch_best_effort(limit: int, after: _QueuePos | None) -> list[_PendingRow]:
+    """Open the queue and load the next batch; an unreadable DB ends the drain (empty list)."""
+    try:
+        conn = _open_pending_puts_db()
+        try:
+            return _load_pending_batch(conn, limit, after)
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error) as e:
+        log.warning('pending_puts load failed during drain: %s', e)
+        return []
+
+
+def _requeue_failed_rows(keys: list[str]) -> None:
+    """Move put-failed rows behind the rest of the queue (N1).
+
+    Without this a row whose put fails permanently keeps its place at the head,
+    and ``limit`` or more of them would use up every drain's budget so the good
+    rows behind never go out.
+    """
+    if not keys:
+        return
+    try:
+        conn = _open_pending_puts_db()
+    except (OSError, sqlite3.Error):
+        return
+    try:
+        now = _store()._now_iso_utc()  # noqa: SLF001 — store collaborator, see _store()
+        conn.executemany('UPDATE pending_puts SET queued_at = ? WHERE key_expr = ?', [(now, k) for k in keys])
+        conn.commit()
+    except sqlite3.Error as e:
+        log.warning('pending_puts requeue failed: %s', e)
+    finally:
+        conn.close()
+
+
+class _DrainAdminCache:
+    """Session wrapper that answers each admin ``get`` once per drain (B1).
+
+    The preflight verdict depends on the key (an overlapping broad storage or a
+    storage that does not cover it refuses only some rows of a scope), so it is
+    decided per row. What is shared is the admin GET: its replies, or the error
+    it raised, are replayed to later rows instead of asking zenohd again.
+    """
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self._gets: dict[str, tuple[list[Any], Exception | None]] = {}
+
+    def get(self, selector: str, **kwargs: Any) -> list[Any]:
+        if selector not in self._gets:
+            try:
+                self._gets[selector] = (list(self._session.get(selector, **kwargs)), None)
+            except Exception as e:  # noqa: BLE001 — replayed to every row, as evaluate_write_key expects
+                self._gets[selector] = ([], e)
+        replies, error = self._gets[selector]
+        if error is not None:
+            raise error
+        return replies
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
+def _replay_pending_row(
+    store: ModuleType,
+    session: Any,
+    refused_scopes: set[str],
+    key_expr: str,
+    kind: str,
+    observation_id: str,
+    payload_json: str,
+) -> _Outcome:
+    """Replay one queued row.
+
+    ``session`` caches admin GETs for the drain, so every row is judged on its own
+    key without another admin GET. ``refused_scopes`` holds scope labels already
+    warned about during this drain: a later refused row of the same scope is kept
+    without another WARNING (B1).
+    """
+    try:
+        replayed = _deserialize_pending_put(kind, observation_id, payload_json)
+    except Exception as e:  # noqa: BLE001
+        # Only a row that cannot be deserialized is truly malformed.
+        log.warning('pending_puts drop malformed row for %s: %s', key_expr, e)
+        _delete_pending_put(key_expr)
+        return 'malformed'
+    spec = scope_from_key(key_expr)
+    scope_label = spec.label if spec else ''
+    try:
+        preflight_write_key(key_expr, session)
+        session.put(key_expr, payload_json)
+        store._record_put_result('ok')  # noqa: SLF001 — store collaborator, see _store()
+    except ScopePreflightError as e:
+        # N4: the queue is the fourth write sink. A row whose scope left
+        # storage_scopes (or whose storage was never rendered) must stay
+        # queued — replaying it would publish into a mesh with no storage
+        # to hold it and then drop the only record that it is pending.
+        if scope_label in refused_scopes:
+            log.debug('pending_puts entry %s blocked by scope preflight, keeping it queued: %s', key_expr, e)
+        else:
+            refused_scopes.add(scope_label)
+            log.warning(
+                'pending_puts entry %s blocked by scope preflight, keeping it queued '
+                '(further refused rows of scope %r are not logged this drain): %s',
+                key_expr,
+                scope_label,
+                e,
+            )
+        return 'blocked'
+    except store._RETRYABLE_EXC as e:  # noqa: SLF001 — store collaborator, see _store()
+        store._record_put_result(f'error: {type(e).__name__}')  # noqa: SLF001 — store collaborator, see _store()
+        log.warning('pending_puts drain stopped at %s: %s', key_expr, e)
+        store._set_zenoh_session_state('disconnected')  # noqa: SLF001 — store collaborator, see _store()
+        store._reset_session()  # noqa: SLF001 — store collaborator, see _store()
+        return 'stop'
+    except Exception as e:  # noqa: BLE001
+        # The row deserialized fine, so this is a put-side failure: the queue
+        # row is the only record, keep it for the next drain (A-B09).
+        log.warning('pending_puts put failed for %s, keeping it queued: %s', key_expr, e)
+        return 'put_failed'
+    # The mesh put succeeded: the row is delivered whatever the local index does
+    # (N2). Keeping it would re-publish the same payload on every drain.
+    try:
+        _apply_replayed_put_to_index(replayed)
+    except Exception as e:  # noqa: BLE001
+        log.warning('pending_puts put %s succeeded but the local index update failed: %s', key_expr, e)
+    _delete_pending_put(key_expr)
+    return 'drained'
+
+
 def _drain_pending_puts_once_locked(limit: int | None = None) -> int:
     """Replay locally queued puts after a successful live write.
 
     Best-effort only: failures are logged and leave the remaining rows queued.
     Work is capped per call so the foreground save path does not block on a
-    large backlog after transport recovery.
+    large backlog after transport recovery: at most ``limit`` rows are put or
+    dropped, and rows the scope preflight refuses cost one cached admin GET per drain
+    and one WARNING per scope (not per row) while never using up that budget (A-B08).
+    The queue itself is bounded by ``_PENDING_PUTS_LIMIT``, so skipping refused
+    rows is a bounded local read.
     """
     if limit is None:
         limit = _PENDING_DRAIN_BATCH
     if limit < 1:
         raise ValueError('limit must be >= 1')
 
-    try:
-        conn = _open_pending_puts_db()
-    except (OSError, sqlite3.Error) as e:
-        log.warning('pending_puts open failed during drain: %s', e)
-        return 0
-    try:
-        total_rows = int(conn.execute('SELECT COUNT(*) FROM pending_puts').fetchone()[0])
-        rows = conn.execute(
-            """
-            SELECT key_expr, kind, observation_id, payload_json
-            FROM pending_puts
-            ORDER BY queued_at ASC, key_expr ASC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-    except sqlite3.Error as e:
-        conn.close()
-        log.warning('pending_puts load failed during drain: %s', e)
-        return 0
-    finally:
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
-
+    rows = _load_pending_batch_best_effort(_PENDING_DRAIN_READ, None)
     if not rows:
         return 0
 
     store = _store()
     drained = 0
-    session = store.get_session()
-    for key_expr, kind, observation_id, payload_json in rows:
-        try:
-            replayed = _deserialize_pending_put(kind, observation_id, payload_json)
-            preflight_write_key(key_expr, session)
-            session.put(key_expr, payload_json)
-            store._record_put_result('ok')  # noqa: SLF001 — store collaborator, see _store()
-            _apply_replayed_put_to_index(replayed)
-            _delete_pending_put(key_expr)
-            drained += 1
-        except ScopePreflightError as e:
-            # N4: the queue is the fourth write sink. A row whose scope left
-            # storage_scopes (or whose storage was never rendered) must stay
-            # queued — replaying it would publish into a mesh with no storage
-            # to hold it and then drop the only record that it is pending.
-            log.warning('pending_puts entry %s blocked by scope preflight, keeping it queued: %s', key_expr, e)
+    attempted = 0  # rows put or dropped this drain; refused rows do not count (A-B08)
+    kept = 0  # rows left queued on purpose this drain
+    put_failed: list[str] = []
+    refused_scopes: set[str] = set()
+    stopped = False
+    session = _DrainAdminCache(store.get_session())
+    while rows and not stopped and attempted < limit:
+        for key_expr, kind, observation_id, payload_json, queued_at in rows:
+            outcome = _replay_pending_row(store, session, refused_scopes, key_expr, kind, observation_id, payload_json)
+            if outcome == 'stop':
+                stopped = True
+                break
+            if outcome == 'blocked':
+                kept += 1
+            else:
+                attempted += 1
+                if outcome == 'drained':
+                    drained += 1
+                elif outcome == 'put_failed':
+                    kept += 1
+                    put_failed.append(key_expr)
+            position = (queued_at, key_expr)
+            if attempted >= limit:
+                break
+        else:
+            rows = _load_pending_batch_best_effort(_PENDING_DRAIN_READ, position)
             continue
-        except store._RETRYABLE_EXC as e:  # noqa: SLF001 — store collaborator, see _store()
-            store._record_put_result(f'error: {type(e).__name__}')  # noqa: SLF001 — store collaborator, see _store()
-            log.warning('pending_puts drain stopped at %s: %s', key_expr, e)
-            store._set_zenoh_session_state('disconnected')  # noqa: SLF001 — store collaborator, see _store()
-            store._reset_session()  # noqa: SLF001 — store collaborator, see _store()
-            break
-        except Exception as e:  # noqa: BLE001
-            log.warning('pending_puts drop malformed row for %s: %s', key_expr, e)
-            _delete_pending_put(key_expr)
+        break
+    _requeue_failed_rows(put_failed)
     remaining = _count_pending_puts()
     store._record_pending_drain_success(drained)  # noqa: SLF001 — store collaborator, see _store()
     if drained:
@@ -297,8 +439,8 @@ def _drain_pending_puts_once_locked(limit: int | None = None) -> int:
             remaining,
             store.get_transport_status().drain_total_succeeded,
         )
-    if total_rows > len(rows):
-        log.info('pending_puts drain capped at %d rows this call (%d still queued)', len(rows), remaining)
+    if attempted >= limit and remaining > kept:
+        log.info('pending_puts drain capped at %d rows this call (%d still queued)', attempted, remaining)
     return drained
 
 
