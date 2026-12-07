@@ -33,6 +33,7 @@ dependencies = [
     "eclipse-zenoh>=1.9.0",
     "fastmcp>=0.1.0",
     "platformdirs>=4.0",
+    "PyYAML>=6.0",
 ]
 
 [project.urls]
@@ -49,7 +50,6 @@ dev = [
 ]
 test = [
     "fastmcp>=0.2",
-    "PyYAML>=6.0",
     "pytest-xdist>=3.0",
 ]
 completion = [

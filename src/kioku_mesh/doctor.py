@@ -336,9 +336,11 @@ def check_embedded_router(
 
         import zenoh as _zenoh
 
+        from .core.transport import build_connect_endpoints_json
+
         tmp_cfg = _zenoh.Config()
         tmp_cfg.insert_json5('mode', '"peer"')
-        tmp_cfg.insert_json5('connect/endpoints', f'["{raw}"]')
+        tmp_cfg.insert_json5('connect/endpoints', build_connect_endpoints_json(raw))
         tmp_cfg.insert_json5('scouting/multicast/enabled', 'false')
         tmp_session = _zenoh.open(tmp_cfg)
         time.sleep(0.3)

@@ -26,6 +26,7 @@ import getpass
 import logging
 import os
 import pathlib
+import shlex
 import socket
 import sys
 import uuid
@@ -240,7 +241,10 @@ def get_pc_id() -> str:
     if existing is None:
         # pc_id exists but is unreadable/empty — a previous process likely
         # crashed between create and write. Surface it rather than caching ''.
-        raise RuntimeError(f'pc_id at {p} exists but has no content')
+        raise RuntimeError(
+            f'pc_id at {p} exists but has no content. '
+            f'Delete it and it is regenerated on the next call: rm {shlex.quote(str(p))}'
+        )
     _pc_id_cache = existing
     return existing
 

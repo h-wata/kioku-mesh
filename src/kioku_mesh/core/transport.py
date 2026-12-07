@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
 import functools
+import json
 import logging
 import os
 import threading
@@ -221,12 +222,27 @@ _RETRYABLE_EXC: tuple[type[BaseException], ...] = (
 )
 
 
+DEFAULT_ZENOH_CONNECT = 'tcp/localhost:7447'
+
+
+def build_connect_endpoints_json(raw: str | None) -> str:
+    """Build the ``connect/endpoints`` JSON array from a ``ZENOH_CONNECT``-style value.
+
+    ``raw`` may hold one endpoint or several separated by commas (the MCP
+    startup probe already tolerates that form). Building the array with
+    ``json.dumps`` keeps quotes / backslashes in a value from breaking out of
+    the string and adding endpoints. An empty / whitespace-only / ``None``
+    value is treated as unset and falls back to ``tcp/localhost:7447``.
+    """
+    endpoints = [part.strip() for part in (raw or '').split(',') if part.strip()]
+    return json.dumps(endpoints or [DEFAULT_ZENOH_CONNECT])
+
+
 def _open_session() -> zenoh.Session:
     """Open a new Zenoh client session using ``ZENOH_CONNECT`` env var."""
-    endpoint = os.environ.get('ZENOH_CONNECT', 'tcp/localhost:7447')
     config = zenoh.Config()
     config.insert_json5('mode', '"client"')
-    config.insert_json5('connect/endpoints', f'["{endpoint}"]')
+    config.insert_json5('connect/endpoints', build_connect_endpoints_json(os.environ.get('ZENOH_CONNECT')))
     return zenoh.open(config)
 
 

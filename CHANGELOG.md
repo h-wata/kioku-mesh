@@ -16,6 +16,7 @@ ADR-0030.
 
 ### Fixed
 
+- transport / identity / config の入力の扱い 3 件を直した (Closes #362)。`ZENOH_CONNECT` を JSON5 に文字列で埋め込んでいたため、`"` を含む値で endpoint が増えていたのを、`json.dumps` で配列を組み立てる共通ヘルパー `build_connect_endpoints_json` に替え、transport と `doctor` の 2 箇所で使う。カンマ区切りは複数 endpoint として扱い、空文字は未設定とみなして既定の `tcp/localhost:7447` に戻す (B-B15)。空の `pc_id` ファイルのエラーに、ファイルのパスと `rm <path>` による再生成の手順を載せた (B-B17)。PyYAML を必須依存にし、設定を別の値として読んでいた簡易パーサのフォールバックを外した (B-B19)。
 - storage render / raw store: `payload_scope_counts` が壊れた JSON 1 行で空の結果を返す問題を、その行だけ飛ばすことで直した (A-B04)。DB パスの `#` / `?` を URI エスケープして、そうしたパスでも数えられるようにした (A-B05)。`LocalRawStore` が raw.db を開くたびに `raw_schema_version` を現行値で上書きしていたのを、既存値が無いときだけ書くようにし、現行より新しい版なら `RawSchemaTooNewError` で開くのを拒否するようにした (A-B12, Closes #351)。
 - keyspace: `mirror_to_tomb_key` / `mirror_to_obs_key` が scope_id `obs` / `tomb` のとき誤った key を返す問題を、marker の位置で置換して直した (A-B25)。`validate_scope_slug` が末尾の改行を許していたのを `fullmatch` にして拒否する (A-B27, Closes #353)。
 - purge / gc: `_scan_obs_by_pc_id` が dict でない payload 1 件で全体を落とす問題を直し、その行だけ警告を出して飛ばすようにした (A-B21)。gc の時刻計算が UTC 以外の tz-aware な `now` を UTC として整形していたのを、`astimezone(UTC)` で正規化するようにした (A-B22)。tombstone gc が tomb を先に消すため obs の削除に失敗すると論理削除済みの obs が復活しうる問題を、obs を先に消す順序にして直した (#372, Closes #350)。
