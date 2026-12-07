@@ -31,7 +31,7 @@ description=None
   action=_StoreAction opts=['--session-id'] dest=session_id nargs=None const=None default='' choices=None required=False metavar=None type=None help=None
   action=_StoreAction opts=['-p', '--project'] dest=project nargs=None const=None default='' choices=None required=False metavar=None type=None help=None
   action=_StoreAction opts=['--since'] dest=since nargs=None const=None default='' choices=None required=False metavar=None type=None help='limit to ISO8601 timestamp and later'
-  action=_StoreAction opts=['-n', '--limit'] dest=limit nargs=None const=None default=50 choices=None required=False metavar=None type=_positive_int help='max results (default: 50)'
+  action=_StoreAction opts=['-n', '--limit'] dest=limit nargs=None const=None default=50 choices=None required=False metavar=None type=positive int help='max results (default: 50)'
   action=_StoreAction opts=['--format'] dest=format nargs=None const=None default='text' choices=['text', 'markdown', 'json'] required=False metavar=None type=None help='output format (default: text)'
   action=_StoreAction opts=['--search-mode'] dest=search_mode nargs=None const=None default='and' choices=['and', 'or', 'and_or'] required=False metavar=None type=None help='search mode: and (default) / or / and_or'
 ### kioku-mesh delete
@@ -45,7 +45,7 @@ description=None
   action=_StoreAction opts=['--until'] dest=until nargs=None const=None default='' choices=None required=False metavar=None type=None help='limit to ISO8601 timestamp and earlier'
   action=_StoreTrueAction opts=['--dry-run'] dest=dry_run nargs=0 const=True default=False choices=None required=False metavar=None type=None help='show count only, do not delete'
   action=_StoreTrueAction opts=['--yes'] dest=yes nargs=0 const=True default=False choices=None required=False metavar=None type=None help='skip interactive confirmation for bulk delete'
-  action=_StoreAction opts=['--batch-size'] dest=batch_size nargs=None const=None default=1000 choices=None required=False metavar=None type=_positive_int help='bulk delete page / progress granularity (default 1000, max 10000)'
+  action=_StoreAction opts=['--batch-size'] dest=batch_size nargs=None const=None default=1000 choices=None required=False metavar=None type=positive int help='bulk delete page / progress granularity (default 1000, max 10000)'
   action=_StoreAction opts=['-r', '--reason'] dest=reason nargs=None const=None default='' choices=None required=False metavar=None type=None help=None
 ### kioku-mesh status
 func=_cmd_status
@@ -65,7 +65,7 @@ func=_cmd_drain
 description=None
   action=_HelpAction opts=['-h', '--help'] dest=help nargs=0 const=None default='==SUPPRESS==' choices=None required=False metavar=None type=None help='show this help message and exit'
   action=_StoreTrueAction opts=['--pending'] dest=pending nargs=0 const=True default=False choices=None required=False metavar=None type=None help='replay queued rows in pending_puts.db'
-  action=_StoreAction opts=['--limit'] dest=limit nargs=None const=None default=None choices=None required=False metavar=None type=_positive_int help='max rows drained per invocation'
+  action=_StoreAction opts=['--limit'] dest=limit nargs=None const=None default=None choices=None required=False metavar=None type=positive int help='max rows drained per invocation'
 ### kioku-mesh gc
 func=_cmd_gc
 description=None
@@ -265,7 +265,7 @@ description='Two phases: `manifest` under the transitional config, `re-put` unde
 func=_cmd_scope_migrate_manifest
 description=None
   action=_HelpAction opts=['-h', '--help'] dest=help nargs=0 const=None default='==SUPPRESS==' choices=None required=False metavar=None type=None help='show this help message and exit'
-  action=_StoreAction opts=['--expected-peers'] dest=expected_peers nargs=None const=None default=None choices=None required=True metavar='N' type=_positive_int help='number of peer routers that must answer the source get (keys held only by a peer that did not answer would be missing from the manifest)'
+  action=_StoreAction opts=['--expected-peers'] dest=expected_peers nargs=None const=None default=None choices=None required=True metavar='N' type=positive int help='number of peer routers that must answer the source get (keys held only by a peer that did not answer would be missing from the manifest)'
   action=_StoreAction opts=['--out'] dest=out nargs=None const=None default='' choices=None required=False metavar='PATH' type=None help='manifest path (default: under ~/.local/share)'
   action=_StoreTrueAction opts=['--dry-run'] dest=dry_run nargs=0 const=True default=False choices=None required=False metavar=None type=None help='print the manifest summary; write no file'
 ### kioku-mesh scope-migrate re-put
@@ -276,7 +276,7 @@ description=None
   action=_StoreAction opts=['--checkpoint'] dest=checkpoint nargs=None const=None default='' choices=None required=False metavar=None type=None help='checkpoint path (default: beside the manifest)'
   action=_StoreTrueAction opts=['--dry-run'] dest=dry_run nargs=0 const=True default=False choices=None required=False metavar=None type=None help='print what would be re-PUT; write nothing'
   action=_StoreTrueAction opts=['--yes'] dest=yes nargs=0 const=True default=False choices=None required=False metavar=None type=None help='skip interactive confirmation'
-  action=_StoreAction opts=['--batch-size'] dest=batch_size nargs=None const=None default=500 choices=None required=False metavar=None type=_positive_int help='keys re-PUT per checkpoint flush (default 500)'
+  action=_StoreAction opts=['--batch-size'] dest=batch_size nargs=None const=None default=500 choices=None required=False metavar=None type=positive int help='keys re-PUT per checkpoint flush (default 500)'
 ### kioku-mesh scope-inventory
 func=_cmd_scope_inventory
 description=None
@@ -301,7 +301,7 @@ description=None
   action=_StoreTrueAction opts=['--yes'] dest=yes nargs=0 const=True default=False choices=None required=False metavar=None type=None help='skip interactive confirmation'
   action=_StoreAction opts=['--scope'] dest=scope nargs=None const=None default='' choices=None required=False metavar=None type=None help='identity scope: agent_family[/client_id[/pc_id[/session_id]]] (1-4 segments)'
   action=_StoreAction opts=['--key-prefix'] dest=key_prefix nargs=None const=None default='' choices=None required=False metavar=None type=None help='advanced: legacy obs key prefix (must start with mem/obs); appends /**'
-  action=_StoreAction opts=['--batch-size'] dest=batch_size nargs=None const=None default=500 choices=None required=False metavar=None type=_positive_int help='records processed per checkpoint flush (default 500, max 10000)'
+  action=_StoreAction opts=['--batch-size'] dest=batch_size nargs=None const=None default=500 choices=None required=False metavar=None type=positive int help='records processed per checkpoint flush (default 500, max 10000)'
   action=_StoreAction opts=['--resume'] dest=resume nargs=None const=None default='' choices=None required=False metavar=None type=None help='resume from an existing checkpoint JSON path'
   action=_StoreAction opts=['--checkpoint'] dest=checkpoint nargs=None const=None default='' choices=None required=False metavar=None type=None help='checkpoint file path (auto-created if not given)'
   action=_StoreAction opts=['--backup-dir'] dest=backup_dir nargs=None const=None default='' choices=None required=False metavar=None type=None help='backup directory (auto-created)'

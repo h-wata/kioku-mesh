@@ -121,6 +121,10 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+# argparse reports ``invalid <type.__name__> value``; show a readable name instead of the function name.
+_positive_int.__name__ = 'positive int'
+
+
 def _iter_delete_targets(args: argparse.Namespace, *, batch_size: int) -> Iterator[Observation]:
     """Yield bulk-delete targets in (created_at, observation_id) DESC order.
 
@@ -1768,6 +1772,9 @@ def _cmd_mcp_install(args: argparse.Namespace) -> int:
         # fresh-install path below.
         try:
             message = mcp_install_module.repair(client, name=args.name)
+        # repair() does not validate --name (an unknown name returns "not found"),
+        # so ValueError is a defensive catch for any other ValueError from the
+        # config readers; the reachable B-B30 cases are UnicodeDecodeError / PermissionError.
         except (FileNotFoundError, ValueError, UnicodeDecodeError, PermissionError) as e:
             print(f'error: {e}', file=sys.stderr)
             return 2

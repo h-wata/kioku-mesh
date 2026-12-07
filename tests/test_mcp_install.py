@@ -1894,6 +1894,54 @@ def test_cli_mcp_install_repair_invalid_name_is_one_line_error(
     assert capsys.readouterr().err.startswith('error:')
 
 
+def _assert_one_line_error_rc2(rc: int, capsys: pytest.CaptureFixture[str]) -> None:
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert err.startswith('error:')
+    assert len(err.strip().splitlines()) == 1
+    assert 'Traceback' not in err
+
+
+def test_cli_mcp_install_non_utf8_config_is_one_line_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # B-B30: UnicodeDecodeError from a non-UTF-8 config must not surface as a traceback.
+    target = tmp_path / 'codex.toml'
+    target.write_bytes(b'\xff\xfe')
+    monkeypatch.setattr(mcp_install.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    monkeypatch.setattr(mcp_install, '_default_codex_config_path', lambda: target)
+    rc = cli_main(['mcp', 'install', '--client', 'codex-cli'])
+    _assert_one_line_error_rc2(rc, capsys)
+
+
+def test_cli_mcp_install_repair_non_utf8_config_is_one_line_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / 'codex.toml'
+    target.write_bytes(b'\xff\xfe')
+    monkeypatch.setattr(mcp_install, '_default_codex_config_path', lambda: target)
+    rc = cli_main(['mcp', 'install', '--client', 'codex-cli', '--repair'])
+    _assert_one_line_error_rc2(rc, capsys)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='chmod 000 does not block root')
+@pytest.mark.parametrize('extra', [[], ['--repair']])
+def test_cli_mcp_install_unreadable_config_is_one_line_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str]
+) -> None:
+    # B-B30: PermissionError from an unreadable config must not surface as a traceback.
+    target = tmp_path / 'codex.toml'
+    target.write_text('[mcp_servers.kioku_mesh]\ncommand = "x"\n')
+    target.chmod(0o000)
+    monkeypatch.setattr(mcp_install.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    monkeypatch.setattr(mcp_install, '_default_codex_config_path', lambda: target)
+    try:
+        rc = cli_main(['mcp', 'install', '--client', 'codex-cli', *extra])
+    finally:
+        target.chmod(0o600)
+    _assert_one_line_error_rc2(rc, capsys)
+
+
 def test_cli_mcp_install_repair_with_dry_run_is_rejected_without_writing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
