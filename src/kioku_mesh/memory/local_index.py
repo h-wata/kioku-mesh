@@ -958,34 +958,115 @@ def _rebuild_fts_from_obs_index(conn: sqlite3.Connection) -> None:
     )
 
 
+_SQLITE_INT_MIN = -(2**63)
+_SQLITE_INT_MAX = 2**63 - 1
+_SKIP_LOG_IDS = 5
+
+
+def _utf8_ok(value: str) -> bool:
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:  # lone surrogate, e.g. a peer's "\\ud800" JSON escape
+        return False
+    return True
+
+
+def _bindable(value: object) -> bool:
+    """Return True when sqlite3 can bind ``value`` without raising."""
+    if value is None or isinstance(value, float):
+        return True
+    if isinstance(value, int):
+        return _SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX
+    if isinstance(value, str):
+        return _utf8_ok(value)
+    return False
+
+
 def _is_indexable(obs: Observation) -> bool:
-    """Return True when ``obs`` has the field types the index binds and FTS-joins.
+    """Return True when every value the index binds for ``obs`` can be bound.
 
-    ``Observation.from_json`` does not validate types, so a malformed payload
-    can reach the bulk rebuild paths and abort the whole transaction on a
-    single bad row (A-B06). Such rows are skipped instead.
+    ``Observation.from_json`` does not validate types, and JSON text can carry
+    a lone surrogate (a JSON backslash-u D800 escape) that only fails at bind time with a
+    non-sqlite ``UnicodeEncodeError``. Such a row would abort a whole bulk
+    apply (A-B06), so it is skipped instead. The check mirrors what the
+    writes actually bind (obs_index row, FTS row, supersedes lookups), so
+    values sqlite accepts (e.g. a float importance) are not dropped.
     """
-    str_or_none = (str, type(None))
-    return (
-        isinstance(obs.observation_id, str)
-        and isinstance(obs.project, str)
-        and isinstance(obs.created_at, str)
-        and isinstance(obs.memory_type, str)
-        and isinstance(obs.importance, int)
-        and not isinstance(obs.importance, bool)
-        and isinstance(obs.subject, str_or_none)
-        and isinstance(obs.summary, str_or_none)
-        and isinstance(obs.expires_at, str_or_none)
-        and isinstance(obs.content, str)
-        and (obs.tags is None or (isinstance(obs.tags, list) and all(isinstance(t, str) for t in obs.tags)))
+    if not isinstance(obs.observation_id, str) or not _utf8_ok(obs.observation_id):
+        return False
+    try:
+        tags_text = ' '.join(obs.tags or [])
+        payload_json = obs.to_json()
+    except (TypeError, ValueError):
+        return False
+    bound = (
+        obs.project,
+        obs.created_at,
+        obs.memory_type,
+        obs.importance,
+        obs.subject,
+        obs.summary,
+        obs.expires_at or None,
+        obs.content,
+        tags_text,
+        payload_json,
+        *_supersede_targets(obs.supersedes),
     )
+    return all(_bindable(v) for v in bound)
 
 
-def _filter_indexable(obs_list: list[Observation]) -> list[Observation]:
-    kept = [o for o in obs_list if _is_indexable(o)]
-    if len(kept) != len(obs_list):
-        log.warning('skipping %d type-invalid observation(s) during index rebuild', len(obs_list) - len(kept))
+def _describe_ids(ids: list[object]) -> str:
+    shown = ', '.join(repr(i)[:80] for i in ids[:_SKIP_LOG_IDS])
+    return shown + (f' (+{len(ids) - _SKIP_LOG_IDS} more)' if len(ids) > _SKIP_LOG_IDS else '')
+
+
+def _filter_indexable(obs_list: list[Observation], context: str) -> tuple[list[Observation], set[str]]:
+    """Split ``obs_list`` into (indexable obs, ids of the skipped ones).
+
+    The skipped ids are still present in the source, so callers count them as
+    seen: an already-indexed row with that id is neither deleted nor shadowed.
+    """
+    kept: list[Observation] = []
+    skipped: list[object] = []
+    for obs in obs_list:
+        if _is_indexable(obs):
+            kept.append(obs)
+        else:
+            skipped.append(obs.observation_id)
+    if skipped:
+        log.warning(
+            'skipping %d observation(s) the index cannot store during %s: %s',
+            len(skipped),
+            context,
+            _describe_ids(skipped),
+        )
+    return kept, {i for i in skipped if isinstance(i, str)}
+
+
+def _filter_tombstones(tomb_ids: dict[str, str], context: str) -> dict[str, str]:
+    """Drop tombstones whose id or ``deleted_at`` is not a bindable string."""
+    kept = {
+        obs_id: deleted_at
+        for obs_id, deleted_at in tomb_ids.items()
+        if isinstance(obs_id, str) and _utf8_ok(obs_id) and isinstance(deleted_at, str) and _utf8_ok(deleted_at)
+    }
+    if len(kept) != len(tomb_ids):
+        skipped = [i for i in tomb_ids if i not in kept]
+        log.warning(
+            'skipping %d tombstone(s) the index cannot store during %s: %s',
+            len(skipped),
+            context,
+            _describe_ids(skipped),
+        )
     return kept
+
+
+def _rollback_quietly(conn: sqlite3.Connection, context: str) -> None:
+    """Roll back after a failed write; a failing rollback is logged, not raised."""
+    try:
+        conn.rollback()  # no-op when no transaction is open
+    except sqlite3.Error as e:
+        log.warning('%s rollback failed: %s', context, e)
 
 
 class LocalIndex:
@@ -1074,8 +1155,18 @@ class LocalIndex:
             log.debug('LocalIndex.wal_checkpoint failed: %s', e)
 
     def upsert(self, obs: Observation) -> None:
-        """Insert or replace ``obs`` in the index, clearing rebuild shadow state."""
+        """Insert or replace ``obs`` in the index, clearing rebuild shadow state.
+
+        Best-effort: an obs the index cannot store (see :func:`_is_indexable`)
+        is skipped with a warning, the same rule the bulk paths apply.
+        """
         if self._disabled or self._conn is None:
+            return
+        if not _is_indexable(obs):
+            log.warning(
+                'LocalIndex.upsert skipping an observation the index cannot store: %s',
+                _describe_ids([obs.observation_id]),
+            )
             return
         row = (
             obs.observation_id,
@@ -1120,7 +1211,7 @@ class LocalIndex:
                     )
                 self._conn.commit()
                 self._maybe_checkpoint_locked()
-            except sqlite3.Error as e:
+            except BaseException as e:
                 # PR #270 Codex review (R2): the DELETE + UPDATE + FTS INSERT
                 # above share sqlite3's implicit transaction. If a later
                 # statement (e.g. the FTS INSERT) fails after an earlier one
@@ -1130,23 +1221,13 @@ class LocalIndex:
                 # see it as already gone while other connections still see
                 # the old committed row, until some unrelated later commit
                 # accidentally flushes it. Roll back so a failed upsert never
-                # leaves torn state behind.
-                try:
-                    self._conn.rollback()
-                except sqlite3.Error as rollback_err:
-                    log.warning('LocalIndex.upsert rollback failed for %s: %s', obs.observation_id, rollback_err)
+                # leaves torn state behind. A-B07: this covers non-sqlite
+                # errors too (including KeyboardInterrupt / SystemExit),
+                # which are re-raised; sqlite errors are logged (best-effort).
+                _rollback_quietly(self._conn, f'LocalIndex.upsert {obs.observation_id}')
+                if not isinstance(e, sqlite3.Error):
+                    raise
                 log.warning('LocalIndex.upsert failed for %s: %s', obs.observation_id, e)
-            except Exception:
-                # A-B07: a malformed peer payload can raise a non-sqlite error
-                # (e.g. TypeError from ``' '.join(obs.tags)``) after the UPSERT
-                # already opened the implicit transaction. Roll back so no
-                # uncommitted half-write stays on the shared connection, then
-                # let the caller see the original error.
-                try:
-                    self._conn.rollback()
-                except sqlite3.Error as rollback_err:
-                    log.warning('LocalIndex.upsert rollback failed for %s: %s', obs.observation_id, rollback_err)
-                raise
 
     def mark_deleted(self, observation_id: str, deleted_at: str) -> None:
         """Stamp ``deleted_at`` on the row matching ``observation_id``.
@@ -1810,7 +1891,8 @@ class LocalIndex:
         mark_missing_shadowed=False (raw.db path): such rows are physically
         deleted because raw.db is the SoT and their absence means they are gone.
         """
-        obs_list = _filter_indexable(obs_list)
+        obs_list, skipped_ids = _filter_indexable(obs_list, 'index rebuild')
+        tomb_ids = _filter_tombstones(tomb_ids, 'index rebuild')
         added = 0
         marked_deleted = 0
         shadowed = 0
@@ -1826,7 +1908,8 @@ class LocalIndex:
                 }
 
                 upsert_rows = []
-                seen_obs_ids: set[str] = set()
+                # Skipped obs still exist in the source: never delete/shadow their rows.
+                seen_obs_ids: set[str] = set(skipped_ids)
                 for obs in obs_list:
                     seen_obs_ids.add(obs.observation_id)
                     payload_json = obs.to_json()
@@ -1934,12 +2017,11 @@ class LocalIndex:
                 for obs in obs_list:
                     _apply_supersedes(self._conn, obs)
                 self._conn.execute('COMMIT')
-            except sqlite3.Error as e:
-                try:
-                    self._conn.execute('ROLLBACK')
-                except Exception:  # noqa: BLE001
-                    pass
-                log.warning('_rebuild_from_observations transaction failed: %s', e)
+            except BaseException as e:
+                # Any error (not only sqlite3.Error, e.g. UnicodeEncodeError or
+                # KeyboardInterrupt) must not strand the open transaction (A-B07).
+                _rollback_quietly(self._conn, '_rebuild_from_observations')
+                log.warning('_rebuild_from_observations transaction failed: %r', e)
                 raise
 
         return RebuildStats(
@@ -2072,7 +2154,8 @@ class LocalIndex:
         duration_ms: int,
     ) -> None:
         """Apply a completed scan and its success metadata in one transaction."""
-        obs_list = _filter_indexable(obs_list)
+        obs_list, skipped_ids = _filter_indexable(obs_list, 'index repair')
+        tomb_ids = _filter_tombstones(tomb_ids, 'index repair')
         with self._lock:
             if self._conn is None:  # closed concurrently
                 return
@@ -2110,7 +2193,7 @@ class LocalIndex:
                     else:
                         stats.updated += 1
 
-                seen_obs_ids = {obs.observation_id for obs in obs_list}
+                seen_obs_ids = {obs.observation_id for obs in obs_list} | skipped_ids
                 mark_rows, orphan_tomb_rows = _split_tombstone_actions(
                     tomb_ids, existing, seen_obs_ids, detect_orphans=stats.mode == REPAIR_MODE_FULL
                 )
@@ -2167,11 +2250,10 @@ class LocalIndex:
                     ),
                 )
                 self._conn.execute('COMMIT')
-            except sqlite3.Error:
-                try:
-                    self._conn.execute('ROLLBACK')
-                except Exception:  # noqa: BLE001
-                    pass
+            except BaseException:
+                # Roll back before anything else commits on this connection
+                # (e.g. _record_repair_failure): a failed apply applies nothing (ADR-0035).
+                _rollback_quietly(self._conn, '_apply_repair')
                 raise
 
     def _record_repair_started(self, mode: str, started_at: str) -> None:

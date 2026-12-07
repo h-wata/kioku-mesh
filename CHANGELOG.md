@@ -16,8 +16,8 @@ ADR-0030.
 
 ### Fixed
 
-- local index: `rebuild` が型不正の observation を 1 件含むだけで全体失敗する問題を直し、その行だけ飛ばすようにした (A-B06, #348)。
-- local index: `upsert` が `TypeError` 等の sqlite 以外の例外で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した (A-B07, #348)。
+- local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
+- local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
 
 ## [1.3.0] - 2026-12-07
 
