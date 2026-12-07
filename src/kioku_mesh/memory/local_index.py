@@ -298,13 +298,23 @@ class _QueryPlan:
     fts_or_order: str
 
 
-def _plan_query(query: str, *, cursor_observation_id: str, fts_cap: str) -> _QueryPlan:
-    """Decide the FTS/LIKE term split and the ranking keys for ``query``."""
+def _plan_query(query: str, *, cursor_observation_id: str, fts_cap: str, include_deleted: bool = False) -> _QueryPlan:
+    """Decide the FTS/LIKE term split and the ranking keys for ``query``.
+
+    ``include_deleted=True`` with a query never uses FTS (``obs_fts`` holds
+    live rows only), so every term is a LIKE predicate and results come back
+    in ``created_at`` order with no bm25 relevance ranking. A cursor
+    (``cursor_observation_id``) also forces ``created_at DESC,
+    observation_id DESC`` ordering on the FTS path so the strict-tuple cursor
+    walk never skips rows (Issue #348 B1).
+    """
     # ADR-0021: 3-stage query fallback. Split multi-term queries into
     # AND semantics; trigram cannot match terms shorter than 3 chars, so
     # those terms are added as payload_json LIKE filters.
     query_terms = query.split()
-    if fts_cap == _FTS_CAP_LIKE:
+    # Issue #348 A-B18: obs_fts only holds live rows, so a query that must also
+    # see hidden rows cannot use it.
+    if fts_cap == _FTS_CAP_LIKE or include_deleted:
         fts_terms: list[str] = []
         like_terms = query_terms
     else:
@@ -329,6 +339,11 @@ def _plan_query(query: str, *, cursor_observation_id: str, fts_cap: str) -> _Que
         # importance first, then bm25 relevance as the in-bucket tiebreak.
         fts_and_order = 'importance DESC, rank'
         fts_or_order = '(rank IS NULL), importance DESC, rank'
+    elif cursor_observation_id:
+        # Issue #348 B1: bm25 order would disagree with the
+        # (created_at, observation_id) cursor bound and drop rows.
+        fts_and_order = 'created_at DESC'
+        fts_or_order = 'created_at DESC'
     else:
         fts_and_order = 'rank'
         fts_or_order = '(rank IS NULL), rank'
@@ -346,6 +361,34 @@ def _plan_query(query: str, *, cursor_observation_id: str, fts_cap: str) -> _Que
 # nothing instead of raising "malformed JSON" and emptying the whole query
 # (Issue #339). Unfiltered searches already skip such rows at decode time.
 _SAFE_PAYLOAD_SQL = "CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END"
+
+# Issue #348 A-B13: short / LIKE-only terms match the same columns FTS indexes
+# (content / subject / summary / tags / project), not the whole payload_json
+# (which would hit key names, client_id host names, UUIDs and timestamps).
+# Issue #348 A-B14: SQLite LOWER() is ASCII-only, so both sides go through the
+# registered ``KM_CASEFOLD`` (Python ``str.casefold``) function instead.
+_LIKE_HAYSTACK_SQL = (
+    'KM_CASEFOLD(COALESCE(json_extract(' + _SAFE_PAYLOAD_SQL + ", '$.content'), '') || ' ' || "
+    "COALESCE(subject, '') || ' ' || COALESCE(summary, '') || ' ' || "
+    "COALESCE((SELECT group_concat(value, ' ') FROM json_each(" + _SAFE_PAYLOAD_SQL + ", '$.tags')), '') "
+    "|| ' ' || COALESCE(project, ''))"
+)
+_LIKE_PRED_SQL = _LIKE_HAYSTACK_SQL + " LIKE ? ESCAPE '\\'"
+
+
+def _like_param(term: str) -> str:
+    return f'%{_escape_like(term.casefold())}%'
+
+
+def _casefold_sql(value: object) -> str:
+    return value.casefold() if isinstance(value, str) else ''
+
+
+def _register_sql_functions(conn: sqlite3.Connection) -> None:
+    try:
+        conn.create_function('KM_CASEFOLD', 1, _casefold_sql, deterministic=True)
+    except sqlite3.Error as e:  # pragma: no cover - very old SQLite
+        log.warning('LocalIndex could not register KM_CASEFOLD: %s', e)
 
 
 def _append_visibility_filters(
@@ -629,8 +672,8 @@ def _build_and_mode_sql(
     (it only needs to add the FTS terms on top).
     """
     for term in plan.like_terms:
-        where.append("LOWER(payload_json) LIKE ? ESCAPE '\\'")
-        params.append(f'%{_escape_like(term.lower())}%')
+        where.append(_LIKE_PRED_SQL)
+        params.append(_like_param(term))
 
     if plan.use_fts:
         # FTS5 path: CTE join for bm25 ranking. ``obs_fts`` can hold
@@ -642,12 +685,13 @@ def _build_and_mode_sql(
         fts_where = (' WHERE ' + ' AND '.join(where)) if where else ''
         match_expr = ' AND '.join(_quote_fts_term(term) for term in plan.fts_terms)
         sql = (
-            'WITH fts_match AS (SELECT observation_id, rank FROM obs_fts WHERE obs_fts MATCH ?), '
+            'WITH fts_match AS (SELECT observation_id AS fts_observation_id, rank '
+            'FROM obs_fts WHERE obs_fts MATCH ?), '
             'ranked AS ('
             'SELECT o.payload_json, o.created_at, o.observation_id, o.importance, f.rank, '
             'ROW_NUMBER() OVER (PARTITION BY o.observation_id ORDER BY f.rank) AS rn '
             'FROM obs_index o '
-            'JOIN fts_match f ON f.observation_id = o.observation_id'
+            'JOIN fts_match f ON f.fts_observation_id = o.observation_id'
             f'{fts_where}'
             ') '
             'SELECT payload_json FROM ranked WHERE rn = 1 '
@@ -673,13 +717,13 @@ def _build_or_mode_sql(
     limit: int,
 ) -> tuple[str, list[object]]:
     """Build the OR-mode query: query terms OR-ed, base filters still AND-ed."""
-    like_or_preds: list[str] = ["LOWER(payload_json) LIKE ? ESCAPE '\\'" for _ in plan.like_terms]
-    like_or_params: list[object] = [f'%{_escape_like(t.lower())}%' for t in plan.like_terms]
+    like_or_preds: list[str] = [_LIKE_PRED_SQL for _ in plan.like_terms]
+    like_or_params: list[object] = [_like_param(t) for t in plan.like_terms]
 
     if plan.use_fts:
         match_expr = ' OR '.join(_quote_fts_term(term) for term in plan.fts_terms)
         # LEFT JOIN so LIKE-only rows (not in obs_fts) are also returned.
-        term_preds = ['f.observation_id IS NOT NULL', *like_or_preds]
+        term_preds = ['f.fts_observation_id IS NOT NULL', *like_or_preds]
         term_or = '(' + ' OR '.join(term_preds) + ')'
         if where:
             combined_where = ' WHERE ' + ' AND '.join(where) + ' AND ' + term_or
@@ -689,12 +733,13 @@ def _build_or_mode_sql(
         # the LEFT JOIN can surface one observation_id more than once
         # if obs_fts holds duplicate rows for it.
         sql = (
-            'WITH fts_match AS (SELECT observation_id, rank FROM obs_fts WHERE obs_fts MATCH ?), '
+            'WITH fts_match AS (SELECT observation_id AS fts_observation_id, rank '
+            'FROM obs_fts WHERE obs_fts MATCH ?), '
             'ranked AS ('
             'SELECT o.payload_json, o.created_at, o.observation_id, o.importance, f.rank, '
             'ROW_NUMBER() OVER (PARTITION BY o.observation_id ORDER BY (f.rank IS NULL), f.rank) AS rn '
             'FROM obs_index o '
-            'LEFT JOIN fts_match f ON f.observation_id = o.observation_id'
+            'LEFT JOIN fts_match f ON f.fts_observation_id = o.observation_id'
             f'{combined_where}'
             ') '
             'SELECT payload_json FROM ranked WHERE rn = 1 '
@@ -735,8 +780,8 @@ def _build_like_fallback_sql(
         like_where = [*where]
         like_params: list[object] = [*params]
         for term in plan.fts_terms:
-            like_where.append("LOWER(payload_json) LIKE ? ESCAPE '\\'")
-            like_params.append(f'%{_escape_like(term.lower())}%')
+            like_where.append(_LIKE_PRED_SQL)
+            like_params.append(_like_param(term))
         like_sql = 'SELECT payload_json FROM obs_index'
         if like_where:
             like_sql += ' WHERE ' + ' AND '.join(like_where)
@@ -746,8 +791,8 @@ def _build_like_fallback_sql(
 
     # 'or' fallback: all terms become OR LIKE.
     all_or_terms = [*plan.fts_terms, *plan.like_terms]
-    or_fallback_preds = ["LOWER(payload_json) LIKE ? ESCAPE '\\'" for _ in all_or_terms]
-    or_fallback_p: list[object] = [f'%{_escape_like(t.lower())}%' for t in all_or_terms]
+    or_fallback_preds = [_LIKE_PRED_SQL for _ in all_or_terms]
+    or_fallback_p: list[object] = [_like_param(t) for t in all_or_terms]
     like_sql = 'SELECT payload_json FROM obs_index'
     if where and or_fallback_preds:
         like_sql += ' WHERE ' + ' AND '.join(where) + ' AND (' + ' OR '.join(or_fallback_preds) + ')'
@@ -863,6 +908,7 @@ def _open_connection(path: str) -> tuple[sqlite3.Connection, str]:
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA synchronous=NORMAL')
     conn.execute('PRAGMA busy_timeout=5000')
+    _register_sql_functions(conn)
     fts_cap = _ensure_schema(conn)
     conn.commit()
     return conn, fts_cap
@@ -1099,6 +1145,8 @@ class LocalIndex:
                     log.warning('LocalIndex open failed (%s); falling back to disabled: %s', path, e)
                     disabled = True
 
+        if conn is not None:
+            _register_sql_functions(conn)
         self._db_path = path
         self._disabled = disabled
         self._conn: sqlite3.Connection | None = conn
@@ -1314,6 +1362,12 @@ class LocalIndex:
     ) -> list[Observation]:
         """SQL-side search returning Observations ordered by created_at DESC.
 
+        Ordering note: a plain query ranks by importance then bm25, but with
+        ``cursor_observation_id`` the order is always ``created_at DESC,
+        observation_id DESC``. ``include_deleted=True`` with a query skips FTS
+        (``obs_fts`` has live rows only), so it is a full LIKE scan ordered by
+        ``created_at`` with no bm25 ranking.
+
         Filters compose with AND. Empty-string filters are skipped (matches
         ``store.search_observations`` semantics). ``query`` runs through a
         3-stage fallback (ADR-0021): space-separated terms use AND
@@ -1368,6 +1422,9 @@ class LocalIndex:
         if self._disabled or self._conn is None:
             return []
         search_mode = _validate_search_mode(search_mode)
+        # Issue #348 A-B19: every mode treats limit <= 0 as 1 (the SQL builders
+        # already did; and_or did not).
+        limit = max(1, limit)
         if search_mode == 'and_or':
             return self._search_and_or(
                 limit=limit,
@@ -1413,7 +1470,12 @@ class LocalIndex:
             cursor_observation_id=cursor_observation_id,
         )
 
-        plan = _plan_query(query, cursor_observation_id=cursor_observation_id, fts_cap=self._fts_cap)
+        plan = _plan_query(
+            query,
+            cursor_observation_id=cursor_observation_id,
+            fts_cap=self._fts_cap,
+            include_deleted=include_deleted,
+        )
         if search_mode == 'and':
             sql, rows_params = _build_and_mode_sql(plan, where, params, limit)
         else:  # search_mode == 'or'

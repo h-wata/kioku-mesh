@@ -1065,8 +1065,8 @@ def test_execute_bulk_purge_keeps_tomb_when_obs_delete_fails(monkeypatch: pytest
     """A failed obs delete must not drop the tomb, or the logically deleted obs resurrects (#350 A-B20)."""
     session = _ObsDeleteFailsSession()
     monkeypatch.setattr(purge, '_store', lambda: _FakeStoreModule(session))
-    obs_key = 'mem/obs/proj/pc/sess/obsid1'
-    tomb_key = 'mem/tomb/proj/pc/sess/obsid1'
+    obs_key = 'mem/obs/claude/cc/pc/sess/obsid1'
+    tomb_key = 'mem/tomb/claude/cc/pc/sess/obsid1'
 
     result = purge.execute_bulk_purge([(obs_key, 'obsid1', 'sess')])
 
@@ -1183,7 +1183,7 @@ def test_purge_tomb_within_tier_keeps_tomb_when_obs_delete_fails(monkeypatch: py
     session = _ObsDeleteFailsSession()
     monkeypatch.setattr(purge, 'delete_key', lambda k: session.delete(k))
     monkeypatch.setattr(purge, '_live_tiers_for_id', lambda oid: set())
-    tomb_key = 'mem/tomb/proj/pc/sess/obsid1'
+    tomb_key = 'mem/tomb/claude/cc/pc/sess/obsid1'
     tomb = Tombstone(observation_id='obsid1', deleted_at='2020-01-01T00:00:00.000000Z')
 
     with pytest.raises(RuntimeError):

@@ -217,3 +217,33 @@ def test_render_storages_reports_an_invalid_scope_list(host_config: Path, capsys
 def test_render_storages_needs_an_existing_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'empty'))
     assert cli_main(['config', 'render-storages', '--dry-run']) == 1
+
+
+def _make_scope_db(path: Path, payloads: list[str]) -> None:
+    con = sqlite3.connect(str(path))
+    con.execute('CREATE TABLE obs_index (observation_id TEXT PRIMARY KEY, payload_json TEXT)')
+    for i, payload in enumerate(payloads):
+        con.execute('INSERT INTO obs_index VALUES (?, ?)', (f'o{i}', payload))
+    con.commit()
+    con.close()
+
+
+def test_payload_scope_counts_skips_malformed_json_row(tmp_path: Path) -> None:
+    from kioku_mesh.core.storage_render import payload_scope_counts
+
+    db = tmp_path / 'index.db'
+    _make_scope_db(
+        db, ['{"visibility": "team", "scope_id": "a"}', 'not json', '{"visibility": "team", "scope_id": "a"}']
+    )
+    assert payload_scope_counts(db) == {'team/a': 2}
+
+
+@pytest.mark.parametrize('dirname', ['plain', 'a#b', 'a?b', 'a%20b'])
+def test_payload_scope_counts_escapes_uri_path(tmp_path: Path, dirname: str) -> None:
+    from kioku_mesh.core.storage_render import payload_scope_counts
+
+    d = tmp_path / dirname
+    d.mkdir()
+    db = d / 'index.db'
+    _make_scope_db(db, ['{"visibility": "team", "scope_id": "a"}'])
+    assert payload_scope_counts(db) == {'team/a': 1}

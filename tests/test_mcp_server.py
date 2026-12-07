@@ -679,9 +679,6 @@ def _status_text(
             pass
 
     monkeypatch.setattr(backend_module, '_backend_cache', _MockBackend())
-    # Per-session counts re-query the real store; stub it out so these stay
-    # hermetic and fast.
-    monkeypatch.setattr(mcp_server_module, 'search_observations', lambda **kwargs: [])  # noqa: ARG005
     monkeypatch.setattr(mcp_server_module, '_utcnow', lambda: now)
 
     async def _go() -> str:
@@ -2985,3 +2982,73 @@ def test_recall_context_summary_only_fits_more_entries_in_budget(monkeypatch: py
     short = _recall({**args, 'summary_only': True})
     assert len(short.encode('utf-8')) <= 4_500
     assert short.count('\nwhy: ') > full.count('\nwhy: ')
+
+
+# ---------------------------------------------------------------------------
+# Issue #354: MCP tool argument validation / delete / this_session_saves
+# ---------------------------------------------------------------------------
+
+
+def _call_tool(name: str, args: dict) -> tuple[bool, str]:
+    async def _go() -> tuple[bool, str]:
+        async with Client(mcp) as client:
+            result = await client.call_tool(name, args, raise_on_error=False)
+            if result.is_error:
+                return True, str(result.content[0].text)
+            return False, str(result.data)
+
+    return _run(_go())
+
+
+_SAVE_ARGS = {'content': 'c', 'subject': 's', 'summary': 's'}
+
+
+def test_status_this_session_saves_counts_on_local_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B-B03: this_session_saves must use the selected backend, not the Zenoh store."""
+    _mk_local_backend(monkeypatch)
+    is_err, _ = _call_tool('save_observation', {**_SAVE_ARGS, 'project': 'b03'})
+    assert not is_err
+    is_err, text = _call_tool('get_memory_status', {})
+    assert not is_err
+    assert 'this_session_saves: 1' in text
+
+
+@pytest.mark.parametrize('ttl', [10**12, -5])
+def test_save_observation_rejects_out_of_range_ttl(monkeypatch: pytest.MonkeyPatch, ttl: int) -> None:
+    """B-B07: huge / negative ttl_sec returns a clear error and saves nothing."""
+    backend = _mk_local_backend(monkeypatch)
+    _, text = _call_tool('save_observation', {**_SAVE_ARGS, 'project': 'b07', 'ttl_sec': ttl})
+    assert 'ttl_sec must be' in text
+    assert 'OverflowError' not in text
+    assert backend.search_observations(project='b07') == []
+
+
+@pytest.mark.parametrize('tool', ['search_memory', 'recall_context'])
+def test_since_iso_garbage_is_an_error_not_empty_result(monkeypatch: pytest.MonkeyPatch, tool: str) -> None:
+    """B-B08: invalid since_iso is reported, not folded into "no match"."""
+    backend = _mk_local_backend(monkeypatch)
+    backend.put_observation(_mk_obs_full('hello world', project='b08'))
+    args: dict = {'query': 'hello', 'since_iso': 'garbage'} if tool == 'search_memory' else {'since_iso': 'garbage'}
+    _, text = _call_tool(tool, args)
+    assert 'invalid since_iso' in text
+    assert 'No matching' not in text
+
+
+def test_delete_memory_twice_does_not_reput_tombstone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B-B09: a second delete reports already-deleted and leaves the tombstone alone."""
+    backend = _mk_local_backend(monkeypatch)
+    obs = _mk_obs_full('delete me twice', project='b09')
+    backend.put_observation(obs)
+    puts: list[str] = []
+    orig = backend.put_tombstone
+
+    def _spy(o: Observation, reason: str = '') -> None:
+        puts.append(reason)
+        orig(o, reason=reason)
+
+    monkeypatch.setattr(backend, 'put_tombstone', _spy)
+    _, first = _call_tool('delete_memory', {'observation_id': obs.observation_id, 'reason': 'first'})
+    _, second = _call_tool('delete_memory', {'observation_id': obs.observation_id, 'reason': 'second'})
+    assert first.startswith('deleted')
+    assert 'already' in second
+    assert puts == ['first']

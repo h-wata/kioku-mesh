@@ -12,6 +12,7 @@ alignment) is covered in ``test_two_node_scope_harness.py``.
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 import sqlite3
@@ -179,6 +180,58 @@ def test_read_manifest_rejects_a_tampered_file(tmp_path: Path) -> None:
 
     with pytest.raises(sm.ScopeMigrationError, match='corrupt'):
         sm.read_manifest(path)
+
+
+def _tamper_payload(path: Path, payload: bytes = b'GARBAGE') -> None:
+    """Swap one entry's payload while leaving its sha256 (and so the digest) alone."""
+    data = json.loads(path.read_text())
+    data['entries'][0]['payload_b64'] = base64.b64encode(payload).decode()
+    path.write_text(json.dumps(data))
+
+
+def test_read_manifest_rejects_a_payload_that_does_not_match_its_sha256(tmp_path: Path) -> None:
+    """The digest covers kind/key/sha256 only, so the payload itself is checked (A-B23)."""
+    manifest = sm.build_manifest(_two_peer_source(), expected_peers=2, now_iso='t')
+    path = tmp_path / 'manifest.json'
+    sm.write_manifest(manifest, path)
+    _tamper_payload(path)
+
+    with pytest.raises(sm.ScopeMigrationError, match='sha256'):
+        sm.read_manifest(path)
+
+
+def test_read_manifest_rejects_an_undecodable_payload(tmp_path: Path) -> None:
+    manifest = sm.build_manifest(_two_peer_source(), expected_peers=2, now_iso='t')
+    path = tmp_path / 'manifest.json'
+    sm.write_manifest(manifest, path)
+    data = json.loads(path.read_text())
+    data['entries'][0]['payload_b64'] = '!!not base64!!'
+    path.write_text(json.dumps(data))
+
+    with pytest.raises(sm.ScopeMigrationError, match='payload'):
+        sm.read_manifest(path)
+
+
+def test_replay_refuses_a_tampered_manifest_without_putting(tmp_path: Path) -> None:
+    """A manifest built in memory with a bad payload is refused before any PUT (A-B23)."""
+    good = sm.build_manifest(_two_peer_source(), expected_peers=2, now_iso='t')
+    bad_entry = sm.ManifestEntry(
+        key=good.entries[0].key,
+        kind=good.entries[0].kind,
+        sha256=good.entries[0].sha256,
+        payload_b64=base64.b64encode(b'GARBAGE').decode(),
+    )
+    bad = sm.Manifest(
+        created_at=good.created_at,
+        selector=good.selector,
+        entries=(bad_entry, *good.entries[1:]),
+        repliers=good.repliers,
+    )
+    session = _SourceSession()
+
+    with pytest.raises(sm.ScopeMigrationError, match='sha256'):
+        sm.replay_manifest(bad, session=session, checkpoint_path=tmp_path / 'cp.json', now_iso='t')
+    assert session.puts == []
 
 
 # -- checkpointed re-PUT -------------------------------------------------------
