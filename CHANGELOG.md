@@ -174,6 +174,7 @@ ADR-0030.
 - Hardened input handling in the messaging delivery adapter.
 - Tightened docker-compose defaults.
 - Hardened messaging input handling.
+- `tls install` / `tls enroll` の入力処理を整えた。
 
 ### Fixed
 

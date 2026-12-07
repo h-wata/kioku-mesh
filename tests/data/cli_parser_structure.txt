@@ -209,6 +209,7 @@ description=None
   action=_StoreAction opts=[] dest=bundle nargs='?' const=None default=None choices=None required=False metavar=None type=None help='path to a saved cert-bundle blob; omit to paste/pipe one on stdin'
   action=_StoreAction opts=['--cert'] dest=cert nargs=None const=None default=None choices=None required=False metavar=None type=None help='(file mode) path to this peer signed certificate; use with --ca'
   action=_StoreAction opts=['--ca'] dest=ca nargs=None const=None default=None choices=None required=False metavar=None type=None help='(file mode) path to the CA certificate; use with --cert'
+  action=_StoreTrueAction opts=['--force'] dest=force nargs=0 const=True default=False choices=None required=False metavar=None type=None help='replace an already-installed CA that differs from the supplied one (verify its fingerprint first)'
 ### kioku-mesh tls enroll
 func=_cmd_tls_enroll
 description=None
@@ -221,6 +222,7 @@ description=None
   action=_StoreAction opts=['--ssh-port'] dest=ssh_port nargs=None const=None default=0 choices=None required=False metavar=None type=int help='SSH port for the CA host (default: ssh default)'
   action=_AppendAction opts=['--ssh-opt'] dest=ssh_opt nargs=None const=None default=[] choices=None required=False metavar='OPT' type=None help="pass an -o option to ssh (repeatable), e.g. --ssh-opt 'StrictHostKeyChecking=accept-new'"
   action=_StoreAction opts=['--timeout'] dest=timeout nargs=None const=None default=60 choices=None required=False metavar=None type=int help='SSH timeout in seconds (default: 60)'
+  action=_StoreTrueAction opts=['--force'] dest=force nargs=0 const=True default=False choices=None required=False metavar=None type=None help='replace an already-installed CA that differs from the supplied one (verify its fingerprint first)'
 ### kioku-mesh tls info
 func=_cmd_tls_info
 description=None

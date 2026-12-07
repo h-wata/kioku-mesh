@@ -9,6 +9,7 @@ wrong TLS key name fails the suite rather than only at zenohd startup.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 import stat
 
@@ -516,3 +517,241 @@ def test_cli_init_tls_rejects_cross_host_udp(xdg: Path, capsys: pytest.CaptureFi
     rc = cli_main(['init', '--mode', 'hub', '--tls', '--listen', 'udp/0.0.0.0:7447', '--print'])
     assert rc == 2
     assert 'UDP' in capsys.readouterr().err
+
+
+def _other_ca_and_cert(tmp_path: Path, key_pem: bytes) -> tuple[bytes, bytes]:
+    """Return a cert for ``key_pem``'s public key signed by a freshly made, unrelated CA."""
+    from cryptography.hazmat.primitives import serialization
+
+    peer_pub = serialization.load_pem_private_key(key_pem, password=None).public_key()
+    return _other_ca_for_public_key(
+        peer_pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    )
+
+
+def _other_ca_for_public_key(pub_pem: bytes) -> tuple[bytes, bytes]:
+    """Return ``(cert_pem, ca_pem)``: a cert for ``pub_pem`` signed by a freshly made, unrelated CA."""
+    from datetime import datetime
+    from datetime import timedelta
+    from datetime import timezone
+
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'other-ca')])
+    now = datetime.now(timezone.utc)
+    ca = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(7)
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=1))
+        .sign(ca_key, hashes.SHA256())
+    )
+    peer_pub = serialization.load_pem_public_key(pub_pem)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'peer')]))
+        .issuer_name(ca_name)
+        .public_key(peer_pub)
+        .serial_number(8)
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=1))
+        .sign(ca_key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM), ca.public_bytes(serialization.Encoding.PEM)
+
+
+def test_install_refuses_to_replace_a_different_ca(xdg: Path, tmp_path: Path) -> None:
+    tls.create_ca()
+    key_pem, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    tls.install(tls.sign_csr(csr_pem), tls.ca_cert_path().read_bytes())
+    original_ca = tls.ca_cert_path().read_bytes()
+
+    cert_pem, other_ca = _other_ca_and_cert(tmp_path, key_pem)
+    with pytest.raises(ValueError, match='SHA-256'):
+        tls.install(cert_pem, other_ca)
+    assert tls.ca_cert_path().read_bytes() == original_ca
+
+    tls.install(cert_pem, other_ca, force=True)
+    assert tls.ca_cert_path().read_bytes() == other_ca
+
+
+def test_cli_install_different_ca_needs_force(xdg: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    tls.create_ca()
+    key_pem, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    tls.install(tls.sign_csr(csr_pem), tls.ca_cert_path().read_bytes())
+    original_ca = tls.ca_cert_path().read_bytes()
+    cert_pem, other_ca = _other_ca_and_cert(tmp_path, key_pem)
+    crt, ca = tmp_path / 'p.crt', tmp_path / 'ca.crt'
+    crt.write_bytes(cert_pem)
+    ca.write_bytes(other_ca)
+    capsys.readouterr()
+
+    assert cli_main(['tls', 'install', '--cert', str(crt), '--ca', str(ca)]) == 2
+    assert 'differs' in capsys.readouterr().err
+    assert tls.ca_cert_path().read_bytes() == original_ca
+
+    assert cli_main(['tls', 'install', '--cert', str(crt), '--ca', str(ca), '--force']) == 0
+    assert 'fingerprint' in capsys.readouterr().out
+    assert tls.ca_cert_path().read_bytes() == other_ca
+
+
+def _installed_store(tmp_path: Path) -> tuple[bytes, bytes, bytes]:
+    """Set up a local CA + enrolled peer; return ``(key_pem, cert_pem, ca_pem)`` as installed."""
+    tls.create_ca()
+    key_pem, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    tls.install(tls.sign_csr(csr_pem), tls.ca_cert_path().read_bytes())
+    return key_pem, tls.peer_cert_path().read_bytes(), tls.ca_cert_path().read_bytes()
+
+
+def test_install_refuses_concatenated_ca_without_force(xdg: Path, tmp_path: Path) -> None:
+    key_pem, cert_pem, ca_pem = _installed_store(tmp_path)
+    _, other_ca = _other_ca_and_cert(tmp_path, key_pem)
+
+    with pytest.raises(ValueError, match='exactly one'):
+        tls.install(cert_pem, ca_pem + other_ca)
+    assert tls.ca_cert_path().read_bytes() == ca_pem
+
+
+def test_install_refuses_concatenated_ca_on_first_install(xdg: Path, tmp_path: Path) -> None:
+    tls.create_ca()
+    key_pem, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    cert_pem = tls.sign_csr(csr_pem)
+    ca_pem = tls.ca_cert_path().read_bytes()
+    _, other_ca = _other_ca_and_cert(tmp_path, key_pem)
+    tls.ca_cert_path().unlink()
+
+    with pytest.raises(ValueError, match='exactly one'):
+        tls.install(cert_pem, ca_pem + other_ca)
+    assert not tls.ca_cert_path().exists()
+
+
+@pytest.mark.parametrize('bad', [b'', b'not a pem', b'-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n'])
+def test_install_refuses_unusable_ca(xdg: Path, tmp_path: Path, bad: bytes) -> None:
+    _, cert_pem, ca_pem = _installed_store(tmp_path)
+    with pytest.raises(ValueError):
+        tls.install(cert_pem, bad, force=True)
+    assert tls.ca_cert_path().read_bytes() == ca_pem
+
+
+def test_install_writes_the_single_parsed_ca(xdg: Path, tmp_path: Path) -> None:
+    _, cert_pem, ca_pem = _installed_store(tmp_path)
+    noisy = b'# comment\r\n' + ca_pem.replace(b'\n', b'\r\n') + b'   \n'
+    tls.install(cert_pem, noisy)
+    assert tls.ca_cert_path().read_bytes() == ca_pem
+
+
+def test_install_refuses_when_existing_ca_file_holds_several(xdg: Path, tmp_path: Path) -> None:
+    key_pem, cert_pem, ca_pem = _installed_store(tmp_path)
+    _, other_ca = _other_ca_and_cert(tmp_path, key_pem)
+    multi = ca_pem + other_ca
+    tls.ca_cert_path().write_bytes(multi)
+
+    with pytest.raises(ValueError, match='not exactly one'):
+        tls.install(cert_pem, ca_pem)
+    assert tls.ca_cert_path().read_bytes() == multi
+
+    tls.install(cert_pem, ca_pem, force=True)
+    assert tls.ca_cert_path().read_bytes() == ca_pem
+
+
+def test_cli_install_concatenated_ca_is_refused(xdg: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    key_pem, cert_pem, ca_pem = _installed_store(tmp_path)
+    _, other_ca = _other_ca_and_cert(tmp_path, key_pem)
+    crt, ca = tmp_path / 'p.crt', tmp_path / 'ca.crt'
+    crt.write_bytes(cert_pem)
+    ca.write_bytes(ca_pem + other_ca)
+    capsys.readouterr()
+
+    assert cli_main(['tls', 'install', '--cert', str(crt), '--ca', str(ca)]) == 2
+    assert 'exactly one' in capsys.readouterr().err
+    assert tls.ca_cert_path().read_bytes() == ca_pem
+
+
+def _csr_public_key_pem(csr_pem: bytes) -> bytes:
+    from cryptography.hazmat.primitives import serialization
+
+    pub = x509.load_pem_x509_csr(csr_pem).public_key()
+    return pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def _stub_enroll_ssh(monkeypatch: pytest.MonkeyPatch, make_bundle: Callable[[bytes], str]) -> None:
+    import subprocess as _sp
+
+    def fake_run(
+        cmd: list[str],
+        input: str | None = None,  # noqa: A002
+        capture_output: bool = False,
+        text: bool = False,
+        timeout: int | None = None,
+    ) -> _sp.CompletedProcess:
+        return _sp.CompletedProcess(cmd, 0, stdout=make_bundle(tls.decode_csr_blob(input)), stderr='')
+
+    monkeypatch.setattr('kioku_mesh.__main__.subprocess.run', fake_run)
+
+
+def _store_snapshot() -> dict[str, bytes]:
+    paths = (tls.peer_key_path(), tls.peer_cert_path(), tls.ca_cert_path())
+    return {p.name: p.read_bytes() for p in paths} | {'csr': tls.peer_csr_path().read_bytes()}
+
+
+def test_cli_enroll_different_ca_is_refused_and_store_untouched(
+    xdg: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _installed_store(tmp_path)
+    before = _store_snapshot()
+
+    def bundle(csr_pem: bytes) -> str:
+        # A bundle whose cert and CA are consistent with each other (so it passes
+        # validate_bundle) but whose CA is not the one already installed.
+        other_cert, other_ca = _other_ca_for_public_key(_csr_public_key_pem(csr_pem))
+        return tls.encode_cert_bundle(other_cert, other_ca)
+
+    _stub_enroll_ssh(monkeypatch, bundle)
+    capsys.readouterr()
+    assert cli_main(['tls', 'enroll', 'user@hub', '--san', '10.0.0.5']) == 2
+    assert 'differs' in capsys.readouterr().err
+    assert _store_snapshot() == before
+
+
+def test_cli_enroll_concatenated_ca_is_refused_and_store_untouched(
+    xdg: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, ca_pem = _installed_store(tmp_path)
+    before = _store_snapshot()
+
+    def bundle(csr_pem: bytes) -> str:
+        _, other_ca = _other_ca_for_public_key(_csr_public_key_pem(csr_pem))
+        return tls.encode_cert_bundle(tls.sign_csr(csr_pem), ca_pem + other_ca)
+
+    _stub_enroll_ssh(monkeypatch, bundle)
+    capsys.readouterr()
+    assert cli_main(['tls', 'enroll', 'user@hub', '--san', '10.0.0.5']) == 2
+    assert 'exactly one' in capsys.readouterr().err
+    assert _store_snapshot() == before
+
+
+def test_cli_enroll_passes_force_through_to_install(
+    xdg: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _installed_store(tmp_path)
+    _stub_enroll_ssh(
+        monkeypatch, lambda csr_pem: tls.encode_cert_bundle(tls.sign_csr(csr_pem), tls.ca_cert_path().read_bytes())
+    )
+    seen: list[bool] = []
+    real_install = tls.install
+
+    def spy(cert_pem: bytes, ca_pem: bytes, force: bool = False) -> None:
+        seen.append(force)
+        real_install(cert_pem, ca_pem, force=force)
+
+    monkeypatch.setattr('kioku_mesh.__main__.tls_module.install', spy)
+    assert cli_main(['tls', 'enroll', 'user@hub', '--san', '10.0.0.5']) == 0
+    assert cli_main(['tls', 'enroll', 'user@hub', '--san', '10.0.0.5', '--force']) == 0
+    assert seen == [False, True]

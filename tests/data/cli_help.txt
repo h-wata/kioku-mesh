@@ -497,7 +497,7 @@ options:
   --days DAYS        certificate validity in days (default: 825)
 
 ### kioku-mesh tls install
-usage: kioku-mesh tls install [-h] [--cert CERT] [--ca CA] [bundle]
+usage: kioku-mesh tls install [-h] [--cert CERT] [--ca CA] [--force] [bundle]
 
 positional arguments:
   bundle       path to a saved cert-bundle blob; omit to paste/pipe one on stdin
@@ -506,10 +506,12 @@ options:
   -h, --help   show this help message and exit
   --cert CERT  (file mode) path to this peer signed certificate; use with --ca
   --ca CA      (file mode) path to the CA certificate; use with --cert
+  --force      replace an already-installed CA that differs from the supplied one (verify its
+               fingerprint first)
 
 ### kioku-mesh tls enroll
 usage: kioku-mesh tls enroll [-h] --san ADDR [--cn CN] [--days DAYS] [--remote-mesh REMOTE_MESH]
-                             [--ssh-port SSH_PORT] [--ssh-opt OPT] [--timeout TIMEOUT]
+                             [--ssh-port SSH_PORT] [--ssh-opt OPT] [--timeout TIMEOUT] [--force]
                              CA-HOST
 
 positional arguments:
@@ -526,6 +528,8 @@ options:
   --ssh-opt OPT         pass an -o option to ssh (repeatable), e.g. --ssh-opt
                         'StrictHostKeyChecking=accept-new'
   --timeout TIMEOUT     SSH timeout in seconds (default: 60)
+  --force               replace an already-installed CA that differs from the supplied one (verify
+                        its fingerprint first)
 
 ### kioku-mesh tls info
 usage: kioku-mesh tls info [-h]

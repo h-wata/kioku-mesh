@@ -2237,12 +2237,13 @@ def _cmd_tls_install(args: argparse.Namespace) -> int:
         return 2
     cert_pem, ca_pem = material
     try:
-        tls_module.install(cert_pem, ca_pem)
+        tls_module.install(cert_pem, ca_pem, force=args.force)
     except ValueError as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
     print(f'installed {tls_module.peer_cert_path()}')
     print(f'installed {tls_module.ca_cert_path()}')
+    print(f'CA SHA-256 fingerprint: {tls_module.ca_fingerprint(ca_pem)}')
     print('next: kioku-mesh init --mode <hub|spoke> --tls --listen ... --force')
     return 0
 
@@ -2304,13 +2305,15 @@ def _cmd_tls_enroll(args: argparse.Namespace) -> int:
     try:
         cert_pem, ca_pem = tls_module.decode_cert_bundle(proc.stdout)
         tls_module.validate_bundle(cert_pem, ca_pem, key_pem)
+        tls_module.check_ca_replacement(ca_pem, args.force)
     except ValueError as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
     # The bundle is good: commit the key/CSR, then install (re-verifies + writes
     # cert + ca). install's checks are guaranteed to pass after validate_bundle.
     tls_module.write_peer_material(key_pem, csr_pem)
-    tls_module.install(cert_pem, ca_pem)
+    tls_module.install(cert_pem, ca_pem, force=args.force)
+    print(f'CA SHA-256 fingerprint: {tls_module.ca_fingerprint(ca_pem)}')
     print(f'enrolled via {args.ca_host}: installed {tls_module.peer_cert_path()} + {tls_module.ca_cert_path()}')
     print('next: kioku-mesh init --mode <hub|spoke> --tls --listen ... --force')
     return 0
@@ -3296,6 +3299,11 @@ def _register_tls_commands(sub: _SubParsers) -> None:
     )
     p_tls_install.add_argument('--cert', help='(file mode) path to this peer signed certificate; use with --ca')
     p_tls_install.add_argument('--ca', help='(file mode) path to the CA certificate; use with --cert')
+    p_tls_install.add_argument(
+        '--force',
+        action='store_true',
+        help='replace an already-installed CA that differs from the supplied one (verify its fingerprint first)',
+    )
     p_tls_install.set_defaults(func=_cmd_tls_install)
 
     p_tls_enroll = p_tls_sub.add_parser(
@@ -3334,6 +3342,11 @@ def _register_tls_commands(sub: _SubParsers) -> None:
         help="pass an -o option to ssh (repeatable), e.g. --ssh-opt 'StrictHostKeyChecking=accept-new'",
     )
     p_tls_enroll.add_argument('--timeout', type=int, default=60, help='SSH timeout in seconds (default: 60)')
+    p_tls_enroll.add_argument(
+        '--force',
+        action='store_true',
+        help='replace an already-installed CA that differs from the supplied one (verify its fingerprint first)',
+    )
     p_tls_enroll.set_defaults(func=_cmd_tls_enroll)
 
     p_tls_info = p_tls_sub.add_parser('info', help='Show local CA / peer certificate details and expiry')

@@ -327,23 +327,77 @@ def validate_bundle(cert_pem: bytes, ca_pem: bytes, key_pem: bytes) -> None:
     already-enrolled peer's key or cert.
     """
     cert = x509.load_pem_x509_certificate(cert_pem)
-    ca_cert = x509.load_pem_x509_certificate(ca_pem)
+    ca_cert = load_single_ca(ca_pem)
     _verify_issued_by(cert, ca_cert)
     key = serialization.load_pem_private_key(key_pem, password=None)
     if not _same_public_key(cert, key):  # type: ignore[arg-type]
         raise ValueError('signed certificate does not match the generated private key')
 
 
-def install(cert_pem: bytes, ca_pem: bytes) -> None:
+def load_single_ca(ca_pem: bytes) -> x509.Certificate:
+    """Parse ``ca_pem`` and return its certificate, requiring exactly one.
+
+    The trust store holds a single CA (ADR-0014). A PEM carrying zero, several or
+    unparseable certificates is refused, so no certificate that was never
+    checked can ride along into ``ca.crt``.
+    """
+    try:
+        certs = x509.load_pem_x509_certificates(ca_pem)
+    except ValueError as e:
+        raise ValueError(f'the supplied CA is not a valid PEM certificate: {e}') from e
+    if len(certs) != 1:
+        raise ValueError(f'the supplied CA must contain exactly one certificate (found {len(certs)}); refusing it')
+    return certs[0]
+
+
+def ca_fingerprint(ca_pem: bytes) -> str:
+    """SHA-256 fingerprint of a CA certificate (colon-separated hex, upper case)."""
+    digest = load_single_ca(ca_pem).fingerprint(hashes.SHA256()).hex().upper()
+    return ':'.join(digest[i : i + 2] for i in range(0, len(digest), 2))
+
+
+def check_ca_replacement(ca_pem: bytes, force: bool = False) -> None:
+    """Raise ValueError if ``ca_pem`` would replace a *different* CA already installed.
+
+    The CA certificate is the trust anchor, so swapping it must be an explicit
+    decision: without ``force`` a differing CA is refused and both fingerprints
+    are reported so they can be compared out of band.
+    """
+    path = ca_cert_path()
+    if force or not path.is_file():
+        return
+    try:
+        installed = x509.load_pem_x509_certificates(path.read_bytes())
+    except ValueError:
+        return  # unreadable existing file is not a trusted anchor; allow replacing it
+    if len(installed) != 1:
+        raise ValueError(
+            f'the CA file at {path} holds {len(installed)} certificates, not exactly one; '
+            'refusing to replace it. Inspect it, then re-run with --force to install the supplied CA.'
+        )
+    current = ca_fingerprint(path.read_bytes())
+    new = ca_fingerprint(ca_pem)
+    if current != new:
+        raise ValueError(
+            f'the supplied CA differs from the CA already installed at {path}; refusing to replace it.\n'
+            f'  installed CA SHA-256: {current}\n'
+            f'  supplied  CA SHA-256: {new}\n'
+            'Verify the new fingerprint out of band, then re-run with --force to replace the trust anchor.'
+        )
+
+
+def install(cert_pem: bytes, ca_pem: bytes, force: bool = False) -> None:
     """Place a signed peer cert + the CA cert into the local TLS store.
 
     Verifies the cert was issued by the supplied CA before writing, so a
     mismatched pair (wrong CA cert, stale peer cert) fails loudly here rather
-    than as an opaque zenohd handshake error later.
+    than as an opaque zenohd handshake error later. A CA that differs from the
+    one already installed is refused unless ``force`` is set.
     """
     cert = x509.load_pem_x509_certificate(cert_pem)
-    ca_cert = x509.load_pem_x509_certificate(ca_pem)
+    ca_cert = load_single_ca(ca_pem)
     _verify_issued_by(cert, ca_cert)
+    check_ca_replacement(ca_pem, force)
     # The cert must also match the private key that stays on this host. A cert
     # minted from another peer's CSR is still validly CA-signed, so the check
     # above would pass it — but zenohd would then load a cert/key pair whose
@@ -358,7 +412,8 @@ def install(cert_pem: bytes, ca_pem: bytes) -> None:
                 'it appears to have been issued for a different peer'
             )
     _write_public(peer_cert_path(), cert_pem)
-    _write_public(ca_cert_path(), ca_pem)
+    # Write the single parsed certificate, not the caller's bytes, so nothing else rides along.
+    _write_public(ca_cert_path(), ca_cert.public_bytes(serialization.Encoding.PEM))
 
 
 # -- inspection ----------------------------------------------------------------
