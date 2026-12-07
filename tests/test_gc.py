@@ -7,6 +7,7 @@ from datetime import timedelta
 from datetime import timezone
 import time
 from typing import Any
+import uuid
 
 import pytest
 
@@ -1071,4 +1072,121 @@ def test_execute_bulk_purge_keeps_tomb_when_obs_delete_fails(monkeypatch: pytest
 
     assert result == (0, 0, 1)
     assert obs_key in session.delete_calls
+    assert tomb_key not in session.delete_calls
+
+
+class _FakeOk:
+    class _Payload:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def to_string(self) -> str:
+            return self._text
+
+    def __init__(self, key: str, payload_json: str) -> None:
+        self.key_expr = key
+        self.payload = self._Payload(payload_json)
+
+
+def test_scan_obs_by_pc_id_skips_non_dict_payload(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A payload that is valid JSON but not an object must not abort the scan (#350 A-B21)."""
+    import json as _json
+
+    good = Observation(
+        content='x',
+        agent_family='claude',
+        client_id='c',
+        pc_id='p' * 32,
+        session_id='s',
+        project='proj',
+        visibility='mesh',
+    )
+    replies = [
+        _FakeOk(good.key_expr.replace(good.observation_id, uuid.uuid4().hex), '[]'),
+        _FakeOk(good.key_expr.replace(good.observation_id, uuid.uuid4().hex), '"str"'),
+        _FakeOk(good.key_expr.replace(good.observation_id, uuid.uuid4().hex), 'null'),
+        _FakeOk(good.key_expr, _json.dumps(_json.loads(good.to_json()))),
+    ]
+    monkeypatch.setattr(purge, '_store', lambda: _FakeStoreModule(object()))
+    monkeypatch.setattr(purge, '_iter_ok_replies_over', lambda *a, **k: iter(replies))
+
+    with caplog.at_level('WARNING'):
+        out = purge._scan_obs_by_pc_id('p' * 32, '')
+
+    assert [o[1] for o in out] == [good.observation_id]
+    assert 'non-object' in caplog.text
+
+
+_JST = timezone(timedelta(hours=9))
+
+
+def test_gc_expired_tombstones_normalizes_non_utc_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    """cutoff_iso must be the UTC instant of a non-UTC aware ``now`` (#350 A-B22)."""
+    captured: list[str] = []
+    monkeypatch.setattr(purge, '_store', lambda: _FakeStoreModule(object()))
+    monkeypatch.setattr(purge, '_list_tombstones', lambda: [])
+    monkeypatch.setattr(purge, '_gc_via_sqlite_index', lambda idx, cutoff_iso, *a: captured.append(cutoff_iso) or 0)
+    _FakeStoreModule.get_index = lambda self: type(
+        'I', (), {'disabled': False, 'rebuild_from_zenoh': lambda s, x: None}
+    )()
+    purge.gc_expired_tombstones(retention_days=0, now=datetime(2026, 12, 5, 12, 0, tzinfo=_JST), project='p')
+    assert captured == ['2026-12-05T03:00:00.000000Z']
+
+
+def test_gc_expired_shadows_normalizes_non_utc_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[str] = []
+
+    class _Idx:
+        disabled = False
+
+        def list_expired_shadowed_obs(self, cutoff_iso: str, project: str = '') -> list[str]:
+            captured.append(cutoff_iso)
+            return []
+
+    class _Store:
+        def get_index(self) -> Any:
+            return _Idx()
+
+    monkeypatch.setattr(purge, '_store', lambda: _Store())
+    purge.gc_expired_shadows(retention_days=0, now=datetime(2026, 12, 5, 12, 0, tzinfo=_JST))
+    assert captured == ['2026-12-05T03:00:00.000000Z']
+
+
+def test_collect_gc_candidates_normalizes_non_utc_now() -> None:
+    seen: dict[str, str] = {}
+
+    class _Idx:
+        disabled = False
+
+        def list_expired_ttl_obs(self, now_iso: str, project: str = '') -> list[Any]:
+            seen['now'] = now_iso
+            return []
+
+        def distinct_projects(self) -> list[str]:
+            return ['p']
+
+        def list_tombstoned_obs_in_project(self, proj: str, cutoff_iso: str) -> list[Any]:
+            seen['cutoff'] = cutoff_iso
+            return []
+
+        def list_expired_shadowed_obs(self, cutoff_iso: str, project: str = '') -> list[str]:
+            return []
+
+    purge.collect_gc_candidates(_Idx(), retention_days=0, now=datetime(2026, 12, 5, 12, 0, tzinfo=_JST))  # type: ignore[arg-type]
+    assert seen == {'now': '2026-12-05T03:00:00.000000Z', 'cutoff': '2026-12-05T03:00:00.000000Z'}
+
+
+def test_purge_tomb_within_tier_keeps_tomb_when_obs_delete_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Obs must be deleted before the tomb, so a failed obs delete leaves the tomb (#372)."""
+    session = _ObsDeleteFailsSession()
+    monkeypatch.setattr(purge, 'delete_key', lambda k: session.delete(k))
+    monkeypatch.setattr(purge, '_live_tiers_for_id', lambda oid: set())
+    tomb_key = 'mem/tomb/proj/pc/sess/obsid1'
+    tomb = Tombstone(observation_id='obsid1', deleted_at='2020-01-01T00:00:00.000000Z')
+
+    with pytest.raises(RuntimeError):
+        purge._purge_tomb_within_tier(_FakeStoreModule(session), tomb_key, tomb)  # type: ignore[arg-type]
+
     assert tomb_key not in session.delete_calls
