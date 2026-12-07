@@ -236,6 +236,7 @@ ADR-0030.
 ### Security
 
 - Check tier on replicated entries.
+- Tightened input handling for index updates.
 
 ### Upgrade notes for v1.3
 

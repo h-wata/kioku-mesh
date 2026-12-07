@@ -388,6 +388,63 @@ def _append_visibility_filters(
             params.append(resolved_now)
 
 
+def _supersede_targets(raw: object) -> list[str]:
+    """Return the usable ids of a ``supersedes`` value: non-empty strings, de-duplicated.
+
+    ``Observation.from_json`` does not validate element types, so a payload
+    may carry nested lists, numbers or ``None`` here; those are dropped
+    without affecting the remaining entries.
+    """
+    if not isinstance(raw, list):
+        return []
+    return list(dict.fromkeys(t for t in raw if isinstance(t, str) and t))
+
+
+def _apply_supersedes(conn: sqlite3.Connection, obs: Observation) -> None:
+    """Mark the rows ``obs`` supersedes, skipping targets that are not valid.
+
+    A target is skipped when it is the observation itself, lives in another
+    project, has a different visibility / scope, is unknown, or when marking
+    it would close a ``superseded_by`` cycle.
+    """
+    targets = _supersede_targets(obs.supersedes)
+    if not targets:
+        return
+    sid = obs.observation_id
+    my_vis = obs.visibility or 'mesh'
+    for target in targets:
+        if target == sid:
+            continue
+        row = conn.execute(
+            'SELECT project, payload_json FROM obs_index WHERE observation_id = ?',
+            (target,),
+        ).fetchone()
+        if row is None or row[0] != obs.project:
+            continue
+        try:
+            payload = json.loads(row[1])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if (payload.get('visibility') or 'mesh') != my_vis or (payload.get('scope_id') or '') != (obs.scope_id or ''):
+            continue
+        # Cycle check: walking up from the superseder must not reach the target.
+        cur: str | None = sid
+        seen: set[str] = set()
+        cyclic = False
+        while cur is not None and cur not in seen:
+            if cur == target:
+                cyclic = True
+                break
+            seen.add(cur)
+            nxt = conn.execute('SELECT superseded_by FROM obs_index WHERE observation_id = ?', (cur,)).fetchone()
+            cur = nxt[0] if nxt else None
+        if cyclic:
+            continue
+        conn.execute('UPDATE obs_index SET superseded_by = ? WHERE observation_id = ?', (sid, target))
+
+
 def _append_json_array_filter(
     where: list[str],
     params: list[object],
@@ -829,23 +886,15 @@ def _ensure_schema(conn: sqlite3.Connection) -> str:
     if superseded_by_is_new:
         conn.execute('ALTER TABLE obs_index ADD COLUMN superseded_by TEXT')
         # R5: backfill superseded_by from payload_json.supersedes for existing rows.
-        import json as _json  # noqa: PLC0415
-
+        # Each payload goes through _apply_supersedes so the backfill enforces the
+        # same project / visibility / scope / cycle rules as the live write paths.
         rows_with_supersedes = conn.execute(
-            'SELECT observation_id, payload_json FROM obs_index '
-            f"WHERE json_extract({_SAFE_PAYLOAD_SQL}, '$.supersedes') IS NOT NULL"
+            f"SELECT payload_json FROM obs_index WHERE json_extract({_SAFE_PAYLOAD_SQL}, '$.supersedes') IS NOT NULL"
         ).fetchall()
-        for superseder_id, payload_json_str in rows_with_supersedes:
+        for (payload_json_str,) in rows_with_supersedes:
             try:
-                payload = _json.loads(payload_json_str)
-                supersedes_list = payload.get('supersedes') or []
-                if supersedes_list:
-                    placeholders = ','.join('?' for _ in supersedes_list)
-                    conn.execute(
-                        f'UPDATE obs_index SET superseded_by = ? '
-                        f'WHERE observation_id IN ({placeholders}) AND superseded_by IS NULL',
-                        [superseder_id, *supersedes_list],
-                    )
+                obs = Observation.from_json(payload_json_str)
+                _apply_supersedes(conn, obs)
             except Exception:  # noqa: BLE001
                 pass
     # Issue #272: expires_at mirrors payload_json.expires_at into a real column
@@ -1015,12 +1064,7 @@ class LocalIndex:
             try:
                 self._conn.execute(_UPSERT_SQL, row)
                 # ADR-0021: update superseded_by on obs this one supersedes.
-                if obs.supersedes:
-                    placeholders = ','.join('?' for _ in obs.supersedes)
-                    self._conn.execute(
-                        f'UPDATE obs_index SET superseded_by = ? WHERE observation_id IN ({placeholders})',
-                        [obs.observation_id, *obs.supersedes],
-                    )
+                _apply_supersedes(self._conn, obs)
                 # ADR-0021: FTS5 lockstep sync. ``obs_fts`` is a plain FTS5
                 # table with no UNIQUE/PRIMARY KEY on ``observation_id``
                 # (FTS5 does not support such constraints), so "INSERT OR
@@ -1846,12 +1890,7 @@ class LocalIndex:
                 # Reconstruct superseded_by from obs_list (reset first for idempotency).
                 self._conn.execute('UPDATE obs_index SET superseded_by = NULL')
                 for obs in obs_list:
-                    if obs.supersedes:
-                        placeholders = ','.join('?' for _ in obs.supersedes)
-                        self._conn.execute(
-                            f'UPDATE obs_index SET superseded_by = ? WHERE observation_id IN ({placeholders})',
-                            [obs.observation_id, *obs.supersedes],
-                        )
+                    _apply_supersedes(self._conn, obs)
                 self._conn.execute('COMMIT')
             except sqlite3.Error as e:
                 try:
@@ -2046,12 +2085,7 @@ class LocalIndex:
                 # is never reset globally, because a repair scan is not a
                 # complete view of the mesh.
                 for obs in upserted_obs:
-                    if obs.supersedes:
-                        placeholders = ','.join('?' for _ in obs.supersedes)
-                        self._conn.execute(
-                            f'UPDATE obs_index SET superseded_by = ? WHERE observation_id IN ({placeholders})',
-                            [obs.observation_id, *obs.supersedes],
-                        )
+                    _apply_supersedes(self._conn, obs)
                 if self._fts_cap != _FTS_CAP_LIKE:
                     for obs in upserted_obs:
                         self._conn.execute(_FTS_DELETE_SQL, (obs.observation_id,))

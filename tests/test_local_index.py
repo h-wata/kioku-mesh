@@ -3925,3 +3925,245 @@ def test_repair_from_zenoh_skips_entries_whose_key_tier_disagrees(tmp_path: Path
         _assert_tier_scan_applied(idx, private, legit, mismatched, marker)
     finally:
         idx.close()
+
+
+def _mk_sup(
+    content: str,
+    *,
+    supersedes: list[str] | None = None,
+    project: str = 'p',
+    visibility: str = 'mesh',
+    scope_id: str = '',
+) -> Observation:
+    return Observation(
+        content=content,
+        project=project,
+        agent_family='claude',
+        client_id='test',
+        pc_id='testpc',
+        session_id='testsession',
+        visibility=visibility,
+        scope_id=scope_id,
+        supersedes=list(supersedes or []),
+    )
+
+
+def _superseded_by(idx: LocalIndex, obs_id: str) -> str | None:
+    row = idx._conn.execute('SELECT superseded_by FROM obs_index WHERE observation_id = ?', (obs_id,)).fetchone()
+    return row[0]
+
+
+def _build_invalid_supersede_cases() -> dict[str, Observation]:
+    selfref = _mk_sup('selfsup')
+    selfref.supersedes = [selfref.observation_id]
+    x = _mk_sup('cycle x')
+    y = _mk_sup('cycle y', supersedes=[x.observation_id])
+    x.supersedes = [y.observation_id]
+    z = _mk_sup('valid old')
+    w = _mk_sup('valid new', supersedes=[z.observation_id])
+    private = _mk_sup('private', visibility='user', scope_id='alice')
+    cross_scope = _mk_sup('meshjunk', supersedes=[private.observation_id])
+    other_proj = _mk_sup('other project', project='q')
+    cross_proj = _mk_sup('crossproj', supersedes=[other_proj.observation_id])
+    return {k: v for k, v in locals().items() if isinstance(v, Observation)}
+
+
+def _assert_invalid_supersedes_ignored(idx: LocalIndex, c: dict[str, Observation]) -> None:
+    assert _superseded_by(idx, c['selfref'].observation_id) is None
+    # exactly one direction of the x<->y cycle may be recorded
+    links = [_superseded_by(idx, c['x'].observation_id), _superseded_by(idx, c['y'].observation_id)]
+    assert links.count(None) >= 1
+    assert _superseded_by(idx, c['private'].observation_id) is None
+    assert _superseded_by(idx, c['other_proj'].observation_id) is None
+    assert _superseded_by(idx, c['z'].observation_id) == c['w'].observation_id
+
+
+def test_invalid_supersedes_ignored_on_upsert(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'sup_upsert.db'))
+    try:
+        c = _build_invalid_supersede_cases()
+        for o in c.values():
+            idx.upsert(o)
+        _assert_invalid_supersedes_ignored(idx, c)
+    finally:
+        idx.close()
+
+
+def test_invalid_supersedes_ignored_on_rebuild(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'sup_rebuild.db'))
+    try:
+        c = _build_invalid_supersede_cases()
+        idx._rebuild_from_observations(list(c.values()), {}, mark_missing_shadowed=False)
+        _assert_invalid_supersedes_ignored(idx, c)
+    finally:
+        idx.close()
+
+
+def _build_malformed_supersedes_cases() -> dict[str, Observation]:
+    """Build a superseder whose list mixes unusable elements with one valid target."""
+    old = _mk_sup('malformed old')
+    new = _mk_sup('malformed new')
+    new.supersedes = [['not-an-id'], {'k': 'v'}, 5, None, '', old.observation_id]  # type: ignore[list-item]
+    return {'old': old, 'new': new}
+
+
+def _assert_malformed_supersedes_ignored(idx: LocalIndex, c: dict[str, Observation]) -> None:
+    assert not idx._conn.in_transaction
+    assert _superseded_by(idx, c['old'].observation_id) == c['new'].observation_id
+    assert _superseded_by(idx, c['new'].observation_id) is None
+
+
+def test_malformed_supersedes_elements_ignored_on_upsert(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'mal_upsert.db'))
+    try:
+        c = _build_malformed_supersedes_cases()
+        for o in c.values():
+            idx.upsert(o)
+        _assert_malformed_supersedes_ignored(idx, c)
+    finally:
+        idx.close()
+
+
+def test_malformed_supersedes_elements_ignored_on_rebuild(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'mal_rebuild.db'))
+    try:
+        c = _build_malformed_supersedes_cases()
+        idx._rebuild_from_observations(list(c.values()), {}, mark_missing_shadowed=False)
+        _assert_malformed_supersedes_ignored(idx, c)
+    finally:
+        idx.close()
+
+
+def test_malformed_supersedes_elements_ignored_on_repair(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'mal_repair.db'))
+    try:
+        c = _build_malformed_supersedes_cases()
+        idx.repair_from_zenoh(_FakeSession(list(c.values()), []))
+        _assert_malformed_supersedes_ignored(idx, c)
+    finally:
+        idx.close()
+
+
+def _build_cross_scope_id_cases() -> dict[str, Observation]:
+    """Build same-visibility, different-scope_id cases: only scope_id can reject the link."""
+    alice = _mk_sup('alice private', visibility='user', scope_id='alice')
+    bob = _mk_sup('bob private', visibility='user', scope_id='bob', supersedes=[alice.observation_id])
+    return {'alice': alice, 'bob': bob}
+
+
+def test_supersedes_rejects_different_scope_id_on_upsert(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'scope_upsert.db'))
+    try:
+        c = _build_cross_scope_id_cases()
+        for o in c.values():
+            idx.upsert(o)
+        assert _superseded_by(idx, c['alice'].observation_id) is None
+    finally:
+        idx.close()
+
+
+def test_supersedes_rejects_different_scope_id_on_rebuild(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'scope_rebuild.db'))
+    try:
+        c = _build_cross_scope_id_cases()
+        idx._rebuild_from_observations(list(c.values()), {}, mark_missing_shadowed=False)
+        assert _superseded_by(idx, c['alice'].observation_id) is None
+    finally:
+        idx.close()
+
+
+def test_supersedes_rejects_different_scope_id_on_repair(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'scope_repair.db'))
+    try:
+        c = _build_cross_scope_id_cases()
+        idx.repair_from_zenoh(_FakeSession(list(c.values()), []))
+        assert _superseded_by(idx, c['alice'].observation_id) is None
+    finally:
+        idx.close()
+
+
+def test_invalid_supersedes_ignored_on_repair(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'sup_repair.db'))
+    try:
+        c = _build_invalid_supersede_cases()
+        idx.repair_from_zenoh(_FakeSession(list(c.values()), []))
+        _assert_invalid_supersedes_ignored(idx, c)
+    finally:
+        idx.close()
+
+
+def _reopen_as_pre_superseded_by_schema(tmp_path: Path, name: str, observations: list[Observation]) -> LocalIndex:
+    """Store ``observations``, drop the superseded_by column, and reopen (R5 migration)."""
+    db = str(tmp_path / name)
+    idx = LocalIndex.connect(db)
+    try:
+        for o in observations:
+            idx.upsert(o)
+    finally:
+        idx.close()
+    with sqlite3.connect(db) as raw:
+        raw.execute('ALTER TABLE obs_index DROP COLUMN superseded_by')
+    return LocalIndex.connect(db)
+
+
+def test_r5_backfill_keeps_valid_same_scope_link(tmp_path: Path) -> None:
+    old = _mk_sup('r5 old')
+    new = _mk_sup('r5 new', supersedes=[old.observation_id])
+    idx = _reopen_as_pre_superseded_by_schema(tmp_path, 'r5_valid.db', [old, new])
+    try:
+        assert _superseded_by(idx, old.observation_id) == new.observation_id
+    finally:
+        idx.close()
+
+
+def test_r5_backfill_rejects_cross_project_link(tmp_path: Path) -> None:
+    other = _mk_sup('r5 other project', project='q')
+    new = _mk_sup('r5 cross project', supersedes=[other.observation_id])
+    idx = _reopen_as_pre_superseded_by_schema(tmp_path, 'r5_proj.db', [other, new])
+    try:
+        assert _superseded_by(idx, other.observation_id) is None
+    finally:
+        idx.close()
+
+
+def test_r5_backfill_rejects_cross_visibility_link(tmp_path: Path) -> None:
+    private = _mk_sup('r5 private', visibility='user', scope_id='alice')
+    new = _mk_sup('r5 cross visibility', supersedes=[private.observation_id])
+    idx = _reopen_as_pre_superseded_by_schema(tmp_path, 'r5_vis.db', [private, new])
+    try:
+        assert _superseded_by(idx, private.observation_id) is None
+    finally:
+        idx.close()
+
+
+def test_r5_backfill_rejects_cross_scope_link(tmp_path: Path) -> None:
+    alice = _mk_sup('r5 alice', visibility='user', scope_id='alice')
+    bob = _mk_sup('r5 bob', visibility='user', scope_id='bob', supersedes=[alice.observation_id])
+    idx = _reopen_as_pre_superseded_by_schema(tmp_path, 'r5_scope.db', [alice, bob])
+    try:
+        assert _superseded_by(idx, alice.observation_id) is None
+    finally:
+        idx.close()
+
+
+def test_r5_backfill_ignores_malformed_elements(tmp_path: Path) -> None:
+    old = _mk_sup('r5 malformed old')
+    new = _mk_sup('r5 malformed new')
+    new.supersedes = [None, 5, {'k': 'v'}, ['x'], old.observation_id]  # type: ignore[list-item]
+    idx = _reopen_as_pre_superseded_by_schema(tmp_path, 'r5_mal.db', [old, new])
+    try:
+        assert _superseded_by(idx, old.observation_id) == new.observation_id
+    finally:
+        idx.close()
+
+
+def test_r5_backfill_does_not_create_cycle(tmp_path: Path) -> None:
+    a = _mk_sup('r5 cycle a')
+    b = _mk_sup('r5 cycle b', supersedes=[a.observation_id])
+    a.supersedes = [b.observation_id]
+    idx = _reopen_as_pre_superseded_by_schema(tmp_path, 'r5_cycle.db', [a, b])
+    try:
+        links = [_superseded_by(idx, a.observation_id), _superseded_by(idx, b.observation_id)]
+        assert links.count(None) >= 1
+    finally:
+        idx.close()
