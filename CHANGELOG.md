@@ -16,6 +16,9 @@ ADR-0030.
 
 ### Fixed
 
+- zenohd install: バイナリの上書きを同一ディレクトリの tmp + fsync + `os.replace` に変え、実行中の zenohd があっても置換でき、途中失敗で新旧が混ざらないようにした。2 つ目の取得・展開に失敗しても既存ファイルは変わらない (B-B14, #360)
+- zenohd install: アーカイブのディレクトリエントリから 0 バイトファイルを作らず、期待ファイルが無ければ `FileNotFoundError` にする。`release_urls` は `MAJOR.MINOR.PATCH[-suffix]` 以外の version を URL に埋める前に `ValueError` で拒否する (B-B38, #360)
+- mcp install: `claude mcp list` の登録済み判定を行頭一致にし、`foo-kioku:` のような別名を登録済みと誤認しないようにした (B-B35, #360)
 - purge / gc: `_scan_obs_by_pc_id` が dict でない payload 1 件で全体を落とす問題を直し、その行だけ警告を出して飛ばすようにした (A-B21)。gc の時刻計算が UTC 以外の tz-aware な `now` を UTC として整形していたのを、`astimezone(UTC)` で正規化するようにした (A-B22)。tombstone gc が tomb を先に消すため obs の削除に失敗すると論理削除済みの obs が復活しうる問題を、obs を先に消す順序にして直した (#372, Closes #350)。
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。

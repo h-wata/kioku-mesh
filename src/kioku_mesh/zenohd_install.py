@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
+import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -16,6 +19,9 @@ from .core.paths import resolve_app_dir
 
 _ZENOHD_REPO = 'eclipse-zenoh/zenoh'
 _ROCKSDB_REPO = 'eclipse-zenoh/zenoh-backend-rocksdb'
+
+#: Accepted release versions, e.g. ``1.9.0`` or ``1.9.0-rc.1`` (no leading ``v``).
+_VERSION_RE = re.compile(r'\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?')
 
 
 def _detect_libc() -> str:
@@ -92,7 +98,12 @@ def release_urls(version: str, target: str) -> dict[str, str]:
     All upstream releases use .zip. The '-standalone' variant is chosen for
     portability: it ships zenohd + plugin .so in a flat zip and works on any
     glibc-based distro. musl/darwin/windows have -standalone only.
+
+    Raises ValueError if ``version`` is not ``MAJOR.MINOR.PATCH[-suffix]``, so a
+    crafted value cannot alter the URL path.
     """
+    if not _VERSION_RE.fullmatch(version):
+        raise ValueError(f'invalid zenoh version {version!r}: expected MAJOR.MINOR.PATCH[-suffix] such as 1.9.0')
     zenohd_base = f'https://github.com/eclipse-zenoh/zenoh/releases/download/{version}'
     rocksdb_base = f'https://github.com/eclipse-zenoh/zenoh-backend-rocksdb/releases/download/{version}'
     # Use '-standalone' variant for portability.
@@ -143,34 +154,57 @@ def download_and_verify(url: str, dest: Path, repo: str, tag: str, asset_name: s
     return dest
 
 
+def _write_atomic(dest: Path, data: bytes) -> None:
+    """Write data to dest via a same-directory tmp file + fsync + os.replace.
+
+    Replacing by rename works even when dest is a running executable, and a
+    failure part-way leaves the previous dest untouched. The tmp file is
+    removed on any failure.
+    """
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f'.{dest.name}.')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, 0o755)
+        os.replace(tmp_name, dest)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
 def extract_binary(archive: Path, binary_name: str, dest_dir: Path) -> Path:
     """Extract binary_name from a .tar.gz or .zip archive into dest_dir.
 
-    Sets the executable bit and returns the installed path.
+    Directory entries are ignored. The file is installed atomically with mode
+    0755 and the installed path is returned. Raises FileNotFoundError if the
+    archive has no regular file named binary_name.
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / binary_name
+    data: bytes | None = None
     if archive.name.endswith('.tar.gz') or archive.name.endswith('.tgz'):
         with tarfile.open(archive, 'r:gz') as tf:
             for member in tf.getmembers():
-                if Path(member.name).name == binary_name:
-                    f = tf.extractfile(member)
-                    if f is not None:
-                        dest.write_bytes(f.read())
+                if not member.isfile() or Path(member.name).name != binary_name:
+                    continue
+                f = tf.extractfile(member)
+                if f is not None:
+                    data = f.read()
                     break
-            else:
-                raise FileNotFoundError(f'{binary_name!r} not found in {archive.name}')
     elif archive.suffix == '.zip':
         with zipfile.ZipFile(archive) as zf:
-            for name in zf.namelist():
-                if Path(name).name == binary_name:
-                    dest.write_bytes(zf.read(name))
-                    break
-            else:
-                raise FileNotFoundError(f'{binary_name!r} not found in {archive.name}')
+            for info in zf.infolist():
+                if info.is_dir() or info.filename.endswith('/') or Path(info.filename).name != binary_name:
+                    continue
+                data = zf.read(info)
+                break
     else:
         raise ValueError(f'unsupported archive format: {archive.suffix!r}')
-    dest.chmod(dest.stat().st_mode | 0o111)
+    if data is None:
+        raise FileNotFoundError(f'{binary_name!r} not found in {archive.name}')
+    _write_atomic(dest, data)
     return dest
 
 
@@ -189,21 +223,40 @@ def install(version: str, bin_dir: Path, *, verbose: bool = False) -> dict[str, 
         print(f'target: {target}')
     urls = release_urls(version, target)
     bin_dir.mkdir(parents=True, exist_ok=True)
-    results: dict[str, Path] = {}
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        zenohd_archive = tmp_path / 'zenohd.zip'
-        if verbose:
-            print(f'downloading {urls["zenohd"]}')
-        download_and_verify(urls['zenohd'], zenohd_archive, _ZENOHD_REPO, version, urls['zenohd_asset'])
-        zenohd_bin = 'zenohd.exe' if 'windows' in target else 'zenohd'
-        results['zenohd'] = extract_binary(zenohd_archive, zenohd_bin, bin_dir)
+    zenohd_bin = 'zenohd.exe' if 'windows' in target else 'zenohd'
+    # Extract every file into a staging dir inside bin_dir first (same
+    # filesystem, so os.replace is atomic) and only then move them into place:
+    # a failure while fetching/extracting the second archive leaves the
+    # previously installed files untouched.
+    staging = Path(tempfile.mkdtemp(dir=bin_dir, prefix='.install-'))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            zenohd_archive = tmp_path / 'zenohd.zip'
+            if verbose:
+                print(f'downloading {urls["zenohd"]}')
+            download_and_verify(urls['zenohd'], zenohd_archive, _ZENOHD_REPO, version, urls['zenohd_asset'])
+            staged_zenohd = extract_binary(zenohd_archive, zenohd_bin, staging)
 
-        rocksdb_archive = tmp_path / 'zenoh-backend-rocksdb.zip'
-        if verbose:
-            print(f'downloading {urls["zenoh_backend_rocksdb"]}')
-        download_and_verify(
-            urls['zenoh_backend_rocksdb'], rocksdb_archive, _ROCKSDB_REPO, version, urls['zenoh_backend_rocksdb_asset']
-        )
-        results['zenoh_backend_rocksdb'] = extract_binary(rocksdb_archive, _rocksdb_lib_name(), bin_dir)
+            rocksdb_archive = tmp_path / 'zenoh-backend-rocksdb.zip'
+            if verbose:
+                print(f'downloading {urls["zenoh_backend_rocksdb"]}')
+            download_and_verify(
+                urls['zenoh_backend_rocksdb'],
+                rocksdb_archive,
+                _ROCKSDB_REPO,
+                version,
+                urls['zenoh_backend_rocksdb_asset'],
+            )
+            lib_name = _rocksdb_lib_name()
+            staged_lib = extract_binary(rocksdb_archive, lib_name, staging)
+        # Not rolled back if the second replace fails (rare: same-fs rename);
+        # each file is individually atomic, so none is ever left half-written.
+        results: dict[str, Path] = {}
+        os.replace(staged_zenohd, bin_dir / zenohd_bin)
+        results['zenohd'] = bin_dir / zenohd_bin
+        os.replace(staged_lib, bin_dir / lib_name)
+        results['zenoh_backend_rocksdb'] = bin_dir / lib_name
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     return results
