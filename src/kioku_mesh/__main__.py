@@ -121,6 +121,10 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+# argparse reports ``invalid <type.__name__> value``; show a readable name instead of the function name.
+_positive_int.__name__ = 'positive int'
+
+
 def _iter_delete_targets(args: argparse.Namespace, *, batch_size: int) -> Iterator[Observation]:
     """Yield bulk-delete targets in (created_at, observation_id) DESC order.
 
@@ -1755,6 +1759,12 @@ def _cmd_mcp_install(args: argparse.Namespace) -> int:
         print(f'error: unknown client {args.client!r}', file=sys.stderr)
         return 2
 
+    if args.repair and args.dry_run:
+        # repair() has no dry-run mode, so honoring --dry-run is impossible;
+        # refuse rather than silently write.
+        print('error: --repair cannot be combined with --dry-run', file=sys.stderr)
+        return 2
+
     if args.repair:
         # --repair edits an existing registration in place (env only); it
         # does not need kioku-mesh-mcp on PATH or --force/--env/--dry-run,
@@ -1762,7 +1772,10 @@ def _cmd_mcp_install(args: argparse.Namespace) -> int:
         # fresh-install path below.
         try:
             message = mcp_install_module.repair(client, name=args.name)
-        except FileNotFoundError as e:
+        # repair() does not validate --name (an unknown name returns "not found"),
+        # so ValueError is a defensive catch for any other ValueError from the
+        # config readers; the reachable B-B30 cases are UnicodeDecodeError / PermissionError.
+        except (FileNotFoundError, ValueError, UnicodeDecodeError, PermissionError) as e:
             print(f'error: {e}', file=sys.stderr)
             return 2
         except RuntimeError as e:
@@ -1787,7 +1800,7 @@ def _cmd_mcp_install(args: argparse.Namespace) -> int:
             force=args.force,
             dry_run=args.dry_run,
         )
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ValueError, UnicodeDecodeError, PermissionError) as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
     except RuntimeError as e:
@@ -2007,7 +2020,7 @@ def _cmd_init(args: argparse.Namespace) -> int:  # noqa: C901, PLR0912
 
     body = _render_mesh_config(args.mode, listen, connect, tls=use_tls)
 
-    config_path = Path(args.out) if args.out else _default_init_path()
+    config_path = Path(args.out).expanduser().resolve() if args.out else _default_init_path()
     # zenohd's RocksDB root must point at the same dir the Python state dir
     # resolves to, honoring the legacy mesh-mem fallback so an existing store
     # is not orphaned on a partially-migrated host (#128).
@@ -2735,7 +2748,7 @@ def _register_observation_commands(sub: _SubParsers) -> None:
     p_search.add_argument('--session-id', dest='session_id', default='')
     _attach_completer(p_search.add_argument('-p', '--project', default=''), _complete_project)
     p_search.add_argument('--since', default='', help='limit to ISO8601 timestamp and later')
-    p_search.add_argument('-n', '--limit', type=int, default=50, help='max results (default: 50)')
+    p_search.add_argument('-n', '--limit', type=_positive_int, default=50, help='max results (default: 50)')
     p_search.add_argument('--format', choices=_SEARCH_FORMATS, default='text', help='output format (default: text)')
     p_search.add_argument(
         '--search-mode',

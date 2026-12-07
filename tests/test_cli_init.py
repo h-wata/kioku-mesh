@@ -820,3 +820,18 @@ def test_init_install_systemd_unit_survives_whitespace_config_path(
     # The file is not written under --print, so the path itself doesn't need
     # to exist. The point is that the unit body quotes the whitespace path.
     _ = unit_path
+
+
+def test_init_install_systemd_resolves_relative_out_to_absolute(
+    force_systemd_supported: None,
+    systemd_unit_under: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # B-B37: a relative --out must not leak into ExecStart as a relative path.
+    monkeypatch.setattr('kioku_mesh.__main__.shutil.which', lambda name: f'/usr/bin/{name}')
+    monkeypatch.chdir(tmp_path)
+    rc = cli_main(['init', '--mode', 'hub', '--listen', '127.0.0.1', '--out', 'rel.json5', '--install-systemd'])
+    assert rc == 0
+    body = systemd_unit_under.read_text()
+    assert f'-c "{tmp_path / "rel.json5"}"' in body
