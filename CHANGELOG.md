@@ -14,6 +14,8 @@ ADR-0030.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-08
+
 ### Fixed
 
 - transport / identity / config の入力の扱い 3 件を直した (Closes #362)。`ZENOH_CONNECT` を JSON5 に文字列で埋め込んでいたため、`"` を含む値で endpoint が増えていたのを、`json.dumps` で配列を組み立てる共通ヘルパー `build_connect_endpoints_json` に替え、transport と `doctor` の 2 箇所で使う。カンマ区切りは複数 endpoint として扱い、空文字は未設定とみなして既定の `tcp/localhost:7447` に戻す (B-B15)。空の `pc_id` ファイルのエラーに、ファイルのパスと `rm <path>` による再生成の手順を載せた (B-B17)。PyYAML を必須依存にし、設定を別の値として読んでいた簡易パーサのフォールバックを外した (B-B19)。
