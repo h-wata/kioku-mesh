@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import pathlib
+import shlex
 
 import pytest
 
@@ -64,8 +65,12 @@ def test_get_pc_id_raises_on_empty_preexisting_file(
     monkeypatch.setenv('KIOKU_MESH_STATE_DIR', str(tmp_path))
     identity.reset_caches()
     (tmp_path / 'pc_id').write_text('')
-    with pytest.raises(RuntimeError, match='empty'):
+    with pytest.raises(RuntimeError) as excinfo:
         identity.get_pc_id()
+    message = str(excinfo.value)
+    assert str(tmp_path / 'pc_id') in message
+    assert f'rm {shlex.quote(str(tmp_path / "pc_id"))}' in message
+    assert 'regenerat' in message
 
 
 def test_state_dir_env_override_wins(
