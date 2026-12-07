@@ -428,6 +428,62 @@ def test_drain_not_blocked_by_scope_refused_rows_at_head_of_queue(monkeypatch: p
     assert [k for k, _ in session.puts] == [allowed.key_expr]
     # refused rows are still queued, exactly as before
     assert pending_queue._count_pending_puts() == len(refused)
+    conn = pending_queue._open_pending_puts_db()
+    try:
+        left = {r[0] for r in conn.execute('SELECT key_expr FROM pending_puts')}
+    finally:
+        conn.close()
+    assert left == {o.key_expr for o in refused}
+
+
+def _enqueue_with_clock(monkeypatch: pytest.MonkeyPatch, observations: list[Any]) -> None:
+    ticks = {'n': 0}
+
+    def _fake_now() -> str:
+        ticks['n'] += 1
+        return f'2026-05-17T00:{ticks["n"] // 60:02d}:{ticks["n"] % 60:02d}.000000Z'
+
+    monkeypatch.setattr(store, '_now_iso_utc', _fake_now)
+    for obs in observations:
+        pending_queue._enqueue_pending_put('observation', obs.key_expr, obs.observation_id, obs.to_json())
+
+
+@pytest.mark.parametrize('n_refused', [10, 200, 999])
+def test_drain_preflight_work_does_not_scale_with_refused_rows(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, n_refused: int
+) -> None:
+    """B1: admin GETs and WARNING lines per drain must not grow with the refused backlog."""
+    declare(monkeypatch, ['mesh', 'team/other'])  # team/other declared but its storage is not rendered
+    refused = [_observation() for _ in range(n_refused)]
+    allowed = _observation('mesh', '')
+    _enqueue_with_clock(monkeypatch, [*refused, allowed])
+
+    session = FakeSession(rendered_storages(scope.resolve_storage_scopes()[:1]))
+    monkeypatch.setattr(store, 'get_session', lambda: session)
+    monkeypatch.setattr(store, 'get_index', lambda: type('I', (), {'upsert': lambda _s, _o: None})())
+
+    with caplog.at_level('WARNING'):
+        assert pending_queue.drain_pending_puts() == 1  # A-B08: the allowed row behind the refused ones is sent
+    assert [k for k, _ in session.puts] == [allowed.key_expr]
+    admin_gets = [s for s in session.selectors if s.endswith('/storages/**') or '/storages' in s]
+    warnings = [r for r in caplog.records if r.levelname == 'WARNING' and 'blocked by scope preflight' in r.message]
+    assert len(admin_gets) <= 4  # per scope, not per row
+    assert len(warnings) <= 2
+    assert pending_queue._count_pending_puts() == n_refused
+
+
+def test_drain_respects_limit_with_mixed_refused_and_allowed_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N3: 5 refused + 15 allowed with limit 10 -> exactly 10 puts."""
+    declare(monkeypatch, ['mesh'])
+    rows = [_observation() for _ in range(5)] + [_observation('mesh', '') for _ in range(15)]
+    _enqueue_with_clock(monkeypatch, rows)
+    session = FakeSession(rendered_storages(scope.resolve_storage_scopes()))
+    monkeypatch.setattr(store, 'get_session', lambda: session)
+    monkeypatch.setattr(store, 'get_index', lambda: type('I', (), {'upsert': lambda _s, _o: None})())
+
+    assert pending_queue.drain_pending_puts(limit=10) == 10
+    assert len(session.puts) == 10
+    assert pending_queue._count_pending_puts() == 10
 
 
 def test_drain_replays_entries_that_pass_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
