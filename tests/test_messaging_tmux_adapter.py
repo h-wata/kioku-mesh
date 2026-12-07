@@ -217,6 +217,15 @@ class TestDefaultScopeAllowlist:
             assert try_inject(_msg(scope='user/bob'), _PANE, self._default_cfg()) is True
         inj.assert_called_once()
 
+    @pytest.mark.parametrize(
+        'scope',
+        ['user/../x', 'user//', 'user/a/b', 'user/bob/', 'user/.', 'user/..'],
+    )
+    def test_default_rejects_malformed_user_id(self, scope: str) -> None:
+        with patch('kioku_mesh.messaging.tmux_adapter._inject_to_pane', return_value=True) as inj:
+            assert try_inject(_msg(scope=scope), _PANE, self._default_cfg()) is False
+        inj.assert_not_called()
+
     @pytest.mark.parametrize('scope', ['mesh', 'team/x', 'users/bob', 'user/', 'userx'])
     def test_default_still_blocks_other_scopes(self, scope: str) -> None:
         with patch('kioku_mesh.messaging.tmux_adapter._inject_to_pane', return_value=True) as inj:

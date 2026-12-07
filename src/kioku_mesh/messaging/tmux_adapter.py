@@ -62,14 +62,17 @@ def _scope_allowed(scope: str, allowlist: list[str]) -> bool:
 
     An entry containing ``/`` (``team/x``) or equal to ``mesh`` must match the
     scope exactly. A bare kind entry (``user``, ``team``) also matches every
-    ``<kind>/<id>`` scope with a non-empty id, because real scopes are written
-    ``user/<id>`` / ``team/<id>`` and would otherwise never match.
+    ``<kind>/<id>`` scope whose id is a single non-empty segment (no ``/``,
+    not ``.`` / ``..``), because real scopes are written ``user/<id>`` /
+    ``team/<id>`` and would otherwise never match.
     """
     for entry in allowlist:
         if scope == entry:
             return True
-        if '/' not in entry and scope.startswith(entry + '/') and len(scope) > len(entry) + 1:
-            return True
+        if '/' not in entry and scope.startswith(entry + '/'):
+            ident = scope[len(entry) + 1 :]
+            if ident and '/' not in ident and ident not in ('.', '..'):
+                return True
     return False
 
 

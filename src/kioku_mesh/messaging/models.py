@@ -120,14 +120,20 @@ class Message:
     def from_json(cls, s: str) -> Message:
         """Parse JSON; unknown fields are captured in _extras for forward compatibility."""
         data: dict[str, Any] = json.loads(s)
-        # created_at is the sender's clock and the base for ttl_sec. Substituting the
-        # receive time would make the value change on every parse (ttl never elapses,
-        # a resend looks like a protocol violation), so a message without it is rejected.
+        # created_at is the sender's clock and the base for ttl_sec, so a message that
+        # relies on it (ttl_sec only, or no expiry at all) is rejected when it is missing:
+        # substituting the receive time would make the deadline move on every parse and
+        # let a message never expire. A message with expires_at has an absolute deadline
+        # that does not depend on created_at, so it is accepted (created_at is filled with
+        # the receive time) and stays purgeable once expired.
         created_at = _parse_dt(data.get('created_at'))
+        expires_at = _parse_dt(data.get('expires_at'))
         if created_at is None:
-            raise ValueError('Message.created_at is required')
+            if expires_at is None:
+                raise ValueError('Message.created_at is required unless expires_at is set')
+            created_at = _utc_now()
         data['created_at'] = created_at
-        data['expires_at'] = _parse_dt(data.get('expires_at'))
+        data['expires_at'] = expires_at
         schema_fields = {f.name for f in _fields(cls) if f.name != '_extras'}
         kwargs: dict[str, Any] = {k: v for k, v in data.items() if k in schema_fields}
         kwargs['_extras'] = {k: v for k, v in data.items() if k not in schema_fields}

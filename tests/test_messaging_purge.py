@@ -433,3 +433,54 @@ class TestMissingCreatedAt:
         del raw['created_at']
         with pytest.raises(ValueError, match='created_at'):
             Message.from_json(json.dumps(raw))
+
+    def test_from_json_rejects_missing_created_at_without_expiry(self) -> None:
+        raw = json.loads(Message(sender_id='s', scope='mesh', payload={}, body='x').to_json())
+        del raw['created_at']
+        raw['expires_at'] = None
+        raw['ttl_sec'] = None
+        with pytest.raises(ValueError, match='created_at'):
+            Message.from_json(json.dumps(raw))
+
+    def test_from_json_accepts_missing_created_at_with_expires_at(self) -> None:
+        raw = json.loads(Message(sender_id='s', scope='mesh', payload={}, body='x').to_json())
+        del raw['created_at']
+        raw['expires_at'] = _past(3600).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        raw['ttl_sec'] = None
+        msg = Message.from_json(json.dumps(raw))
+        from kioku_mesh.messaging.models import is_expired
+
+        assert is_expired(msg) is True
+
+    def test_purge_deletes_expired_message_without_created_at(self, tmp_path: Path) -> None:
+        raw = json.loads(_make_msg(expires_at=_past(3600)).to_json())
+        del raw['created_at']
+        reply = MagicMock()
+        reply.ok = MagicMock()
+        reply.ok.key_expr = 'msg/mesh/inbox/session/s/nocreated'
+        reply.ok.payload.to_bytes.return_value = json.dumps(raw).encode('utf-8')
+        session = MagicMock()
+        session.get.return_value = [reply]
+        index = LocalMessageIndex(tmp_path / 'messaging' / 'inbox.db')
+
+        count, scan_ok = purge_expired_msgs(session, index)
+
+        assert scan_ok is True
+        assert count == 1
+        session.delete.assert_called_once_with('msg/mesh/inbox/session/s/nocreated')
+
+    def test_expiry_boundary_is_inclusive(self) -> None:
+        from unittest.mock import patch as _patch
+
+        from kioku_mesh.messaging import models as models_mod
+
+        deadline = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        msg = Message(sender_id='s', scope='mesh', payload={}, body='x', expires_at=deadline)
+
+        class _FrozenDT(datetime):
+            @classmethod
+            def now(cls, tz=None):  # noqa: ANN001, ANN206
+                return deadline
+
+        with _patch.object(models_mod, 'datetime', _FrozenDT):
+            assert models_mod.is_expired(msg) is True

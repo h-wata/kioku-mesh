@@ -423,6 +423,21 @@ class TestPromoteWithoutSubject:
         assert bridge.promote(msg) is True
         assert save_fn.call_args.kwargs['subject'].strip() != ''
 
+    def test_control_chars_are_stripped_from_subject(self) -> None:
+        bridge, save_fn = _make_bridge()
+        msg = _make_msg(body='\x1b[31mfoo\x1b[0m\x07bar\x7f\x9bbaz', promote_hint=True)
+        bridge.promote(msg)
+        subject = save_fn.call_args.kwargs['subject']
+        assert subject == '[31mfoo[0mbarbaz'
+        assert not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in subject)
+
+    def test_control_only_first_line_falls_back_to_msg_id(self) -> None:
+        bridge, save_fn = _make_bridge()
+        msg = _make_msg(body='\x1b\x07', promote_hint=True)
+        msg.payload = {'promote_hint': True}
+        bridge.promote(msg)
+        assert save_fn.call_args.kwargs['subject'].startswith('msg:')
+
     def test_explicit_subject_is_kept(self) -> None:
         bridge, save_fn = _make_bridge()
         msg = _make_msg(body='body text', promote_hint=True)

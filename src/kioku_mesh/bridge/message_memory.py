@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import timezone
 import json
+import re
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from kioku_mesh.core import config as _config
@@ -149,6 +150,8 @@ def _visibility_for_scope(scope: str) -> str:
 
 
 _SUBJECT_MAX_CHARS = 120
+# C0 / DEL / C1 control characters (includes ESC, so ANSI sequences lose their introducer).
+_CONTROL_CHARS_RE = re.compile('[\x00-\x1f\x7f-\x9f]')
 
 
 def _fallback_subject(msg: Any, content: str) -> str:
@@ -158,7 +161,7 @@ def _fallback_subject(msg: Any, content: str) -> str:
     the content (truncated), or ``msg:<id prefix>`` when there is no content.
     """
     for line in str(content).splitlines():
-        line = line.strip()
+        line = _CONTROL_CHARS_RE.sub('', line).strip()
         if line:
             return line[:_SUBJECT_MAX_CHARS]
     return f'msg:{str(msg.msg_id)[:8]}'
