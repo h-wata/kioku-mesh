@@ -16,6 +16,7 @@ ADR-0030.
 
 ### Fixed
 
+- MCP tool の引数検証と応答の不整合 5 件を直した (Closes #354)。`check_messages` は tz なしの `since_iso` を UTC とみなし、TypeError で落ちなくなった (B-B02)。`get_memory_status` の `this_session_saves` は選択中の backend で数える (B-B03)。`save_observation` の `ttl_sec` は 0..10 年の範囲外ならエラー文字列を返す (B-B07)。`search_memory` / `recall_context` は不正な `since_iso` を `invalid since_iso` として返す (B-B08)。`delete_memory` は削除済み id に tombstone を再 put せず already deleted と返す (B-B09)
 - local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
 - local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
 - pending queue の drain で、put が retryable 以外の例外を投げると、送れていない行を malformed と
