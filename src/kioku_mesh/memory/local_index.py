@@ -997,7 +997,7 @@ def _is_indexable(obs: Observation) -> bool:
     try:
         tags_text = ' '.join(obs.tags or [])
         payload_json = obs.to_json()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False
     bound = (
         obs.project,
@@ -1023,8 +1023,9 @@ def _describe_ids(ids: list[object]) -> str:
 def _filter_indexable(obs_list: list[Observation], context: str) -> tuple[list[Observation], set[str]]:
     """Split ``obs_list`` into (indexable obs, ids of the skipped ones).
 
-    The skipped ids are still present in the source, so callers count them as
-    seen: an already-indexed row with that id is neither deleted nor shadowed.
+    The skipped ids are still present in the source, so an already-indexed row
+    with that id is neither deleted nor shadowed. They are not "seen" for
+    tombstone orphan detection, though.
     """
     kept: list[Observation] = []
     skipped: list[object] = []
@@ -1908,8 +1909,7 @@ class LocalIndex:
                 }
 
                 upsert_rows = []
-                # Skipped obs still exist in the source: never delete/shadow their rows.
-                seen_obs_ids: set[str] = set(skipped_ids)
+                seen_obs_ids: set[str] = set()
                 for obs in obs_list:
                     seen_obs_ids.add(obs.observation_id)
                     payload_json = obs.to_json()
@@ -1948,6 +1948,8 @@ class LocalIndex:
                     else:
                         unchanged += 1
 
+                # Skipped ids stay out of the tombstone split: a valid tombstone for an
+                # unindexed skipped obs must still become an orphan placeholder.
                 mark_rows, orphan_tomb_rows = _split_tombstone_actions(tomb_ids, existing, seen_obs_ids)
                 marked_deleted = len(mark_rows)
                 orphaned = len(orphan_tomb_rows)
@@ -1955,7 +1957,13 @@ class LocalIndex:
                 stale_rows: list[tuple[str, str]] = []
                 shadowed_at = _shadow_now_iso()
                 for obs_id, (deleted_at, existing_shadowed_at, _) in existing.items():
-                    if deleted_at is None and existing_shadowed_at is None and obs_id not in seen_obs_ids:
+                    # Skipped obs still exist in the source: never delete/shadow their rows.
+                    if (
+                        deleted_at is None
+                        and existing_shadowed_at is None
+                        and obs_id not in seen_obs_ids
+                        and obs_id not in skipped_ids
+                    ):
                         stale_rows.append((shadowed_at, obs_id))
                         shadowed += 1
 
@@ -2193,7 +2201,7 @@ class LocalIndex:
                     else:
                         stats.updated += 1
 
-                seen_obs_ids = {obs.observation_id for obs in obs_list} | skipped_ids
+                seen_obs_ids = {obs.observation_id for obs in obs_list}
                 mark_rows, orphan_tomb_rows = _split_tombstone_actions(
                     tomb_ids, existing, seen_obs_ids, detect_orphans=stats.mode == REPAIR_MODE_FULL
                 )
