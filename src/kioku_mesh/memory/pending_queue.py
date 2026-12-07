@@ -24,6 +24,7 @@ import threading
 from types import ModuleType
 from typing import Any, Literal
 
+from ..core.identity import ensure_owner_only_file
 from ..core.identity import state_dir
 from ..core.models import Observation
 from ..core.models import Tombstone
@@ -74,7 +75,9 @@ def _pending_puts_db_path() -> str:
 
 def _open_pending_puts_db() -> sqlite3.Connection:
     """Open the local pending-puts SQLite DB, creating schema as needed."""
-    conn = sqlite3.connect(_pending_puts_db_path(), timeout=5.0)
+    db_path = _pending_puts_db_path()
+    ensure_owner_only_file(db_path)
+    conn = sqlite3.connect(db_path, timeout=5.0)
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA synchronous=NORMAL')
     conn.execute(
@@ -93,22 +96,35 @@ def _open_pending_puts_db() -> sqlite3.Connection:
 
 
 def _trim_pending_puts_locked(conn: sqlite3.Connection) -> None:
-    """Keep only the newest ``_PENDING_PUTS_LIMIT`` queued rows."""
+    """Keep only ``_PENDING_PUTS_LIMIT`` queued rows, newest first.
+
+    Overflow rows are dropped oldest first, but tombstones go last: losing a
+    tombstone means a deletion never propagates, while a lost observation can
+    be saved again. The dropped count by kind is logged as a warning (A-B10).
+    """
     row_count = conn.execute('SELECT COUNT(*) FROM pending_puts').fetchone()[0]
     overflow = row_count - _PENDING_PUTS_LIMIT
     if overflow <= 0:
         return
-    conn.execute(
+    victims = conn.execute(
         """
-        DELETE FROM pending_puts
-        WHERE key_expr IN (
-          SELECT key_expr
-          FROM pending_puts
-          ORDER BY queued_at ASC, key_expr ASC
-          LIMIT ?
-        )
+        SELECT key_expr, kind
+        FROM pending_puts
+        ORDER BY (kind = 'tombstone') ASC, queued_at ASC, key_expr ASC
+        LIMIT ?
         """,
         (overflow,),
+    ).fetchall()
+    conn.executemany('DELETE FROM pending_puts WHERE key_expr = ?', [(key,) for key, _ in victims])
+    by_kind: dict[str, int] = {}
+    for _, kind in victims:
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+    detail = ', '.join(f'{kind}={n}' for kind, n in sorted(by_kind.items()))
+    log.warning(
+        'pending_puts over limit %d: dropped %d oldest queued row(s) (%s); dropped writes will not be replayed',
+        _PENDING_PUTS_LIMIT,
+        len(victims),
+        detail,
     )
 
 

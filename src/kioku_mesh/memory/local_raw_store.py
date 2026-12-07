@@ -12,6 +12,7 @@ import sqlite3
 import threading
 from typing import Iterator
 
+from ..core.identity import ensure_owner_only_file
 from ..core.models import Observation
 from ..core.models import Tombstone
 
@@ -41,7 +42,8 @@ CREATE TABLE IF NOT EXISTS local_tomb (
 
 
 def _open_raw_conn(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_owner_only_file(path)
     conn = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA synchronous=NORMAL')
