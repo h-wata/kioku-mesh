@@ -95,22 +95,39 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _cert_not_after_utc(cert: x509.Certificate) -> datetime:
+    """Return the certificate's notAfter as a UTC-aware datetime.
+
+    ``not_valid_after_utc`` exists only in cryptography >= 42; the declared floor
+    is 41, where only the naive ``not_valid_after`` is available.
+    """
+    try:
+        return cert.not_valid_after_utc
+    except AttributeError:
+        return cert.not_valid_after.replace(tzinfo=timezone.utc)
+
+
 def _check_days(days: int) -> None:
     if not 1 <= days <= MAX_DAYS:
         raise ValueError(f'days must be between 1 and {MAX_DAYS}, got {days}')
 
 
+def _refuse_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f'refusing to write {path}: it is a symlink (remove it and retry)')
+
+
 def _atomic_write(path: Path, data: bytes, mode: int) -> None:
     """Write ``data`` to ``path`` via tmp file + ``os.replace`` with ``mode`` perms.
 
-    Refuses when ``path`` is a symlink: a planted link (``peer.key -> ~/.ssh/...``)
-    would otherwise make us overwrite whatever it points at. The tmp file is
+    Refuses when ``path`` itself is a symlink: a planted link (``peer.key -> ~/.ssh/...``)
+    would otherwise make us overwrite whatever it points at. A symlinked *parent*
+    directory is followed and allowed (dotfiles-managed layouts). The tmp file is
     created ``O_EXCL | O_NOFOLLOW`` with the final mode, so a secret is never
     briefly world-readable and a half-written file never replaces a good one.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        raise ValueError(f'refusing to write {path}: it is a symlink (remove it and retry)')
+    _refuse_symlink(path)
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     try:
@@ -121,9 +138,9 @@ def _atomic_write(path: Path, data: bytes, mode: int) -> None:
     try:
         try:
             os.write(fd, data)
+            os.fchmod(fd, mode)  # umask may have narrowed the mode on create
         finally:
             os.close(fd)
-        os.chmod(tmp, mode)  # umask may have narrowed the mode on create
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -333,7 +350,7 @@ def sign_csr(
     check_sans(_san_strings(san_ext), allow_sans, allow_wildcard)
 
     now = _utcnow()
-    ca_not_after = ca_cert.not_valid_after_utc
+    ca_not_after = _cert_not_after_utc(ca_cert)
     if now >= ca_not_after:
         raise ValueError(f'the CA certificate expired on {ca_not_after:%Y-%m-%d}; create a new CA before signing')
     # A leaf must not outlive its issuer: cap at the CA's notAfter.
@@ -473,9 +490,10 @@ def install(cert_pem: bytes, ca_pem: bytes, force: bool = False) -> None:
     cert = x509.load_pem_x509_certificate(cert_pem)
     ca_cert = load_single_ca(ca_pem)
     _verify_issued_by(cert, ca_cert)
-    if cert.not_valid_after_utc <= _utcnow():
+    cert_not_after = _cert_not_after_utc(cert)
+    if cert_not_after <= _utcnow():
         raise ValueError(
-            f'signed certificate expired on {cert.not_valid_after_utc:%Y-%m-%d}; '
+            f'signed certificate expired on {cert_not_after:%Y-%m-%d}; '
             'ask the CA host to sign a fresh one (--force does not override this)'
         )
     check_ca_replacement(ca_pem, force)
@@ -492,6 +510,10 @@ def install(cert_pem: bytes, ca_pem: bytes, force: bool = False) -> None:
                 f'signed certificate does not match the local private key at {key_path}; '
                 'it appears to have been issued for a different peer'
             )
+    # Check both destinations before writing either, so a symlinked ca.crt cannot
+    # leave peer.crt replaced and the store half-updated.
+    _refuse_symlink(peer_cert_path())
+    _refuse_symlink(ca_cert_path())
     _write_public(peer_cert_path(), cert_pem)
     # Write the single parsed certificate, not the caller's bytes, so nothing else rides along.
     _write_public(ca_cert_path(), ca_cert.public_bytes(serialization.Encoding.PEM))
@@ -532,12 +554,7 @@ def inspect_cert(cert_pem: bytes) -> CertInfo:
         is_ca = bool(bc.ca)
     except x509.ExtensionNotFound:
         pass
-    # not_valid_after_utc is timezone-aware (cryptography >= 42); fall back to
-    # the naive attribute and stamp UTC for older builds.
-    try:
-        not_after = cert.not_valid_after_utc
-    except AttributeError:
-        not_after = cert.not_valid_after.replace(tzinfo=timezone.utc)
+    not_after = _cert_not_after_utc(cert)
     return CertInfo(
         subject=cert.subject.rfc4514_string(),
         issuer=cert.issuer.rfc4514_string(),
