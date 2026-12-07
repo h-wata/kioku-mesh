@@ -120,6 +120,36 @@ def test_mirror_key_helpers_are_marker_relative() -> None:
     assert keyspace.mirror_to_obs_key(keyspace.mirror_to_tomb_key(legacy_obs)) == legacy_obs
 
 
+def test_mirror_key_helpers_handle_marker_named_scope_id() -> None:
+    import pytest
+
+    args = ('claude', 'cc', 'pc1', 's1', _ID)
+    for vis, scope in (('user', 'obs'), ('user', 'tomb'), ('team', 'obs'), ('team', 'tomb')):
+        obs = keyspace.obs_key(vis, scope, *args)
+        tomb = keyspace.tomb_key(vis, scope, *args)
+        assert keyspace.mirror_to_tomb_key(obs) == tomb
+        assert keyspace.mirror_to_obs_key(tomb) == obs
+    assert keyspace.mirror_to_tomb_key(f'mem/user/obs/obs/claude/cc/pc1/s1/{_ID}') == (
+        f'mem/user/obs/tomb/claude/cc/pc1/s1/{_ID}'
+    )
+    # a key whose marker slot holds the wrong marker is rejected, not rewritten elsewhere
+    with pytest.raises(ValueError):
+        keyspace.mirror_to_tomb_key(f'mem/user/obs/tomb/claude/cc/pc1/s1/{_ID}')
+    with pytest.raises(ValueError):
+        keyspace.mirror_to_obs_key(f'mem/user/obs/obs/claude/cc/pc1/s1/{_ID}')
+
+
+def test_validate_scope_slug_rejects_trailing_newline() -> None:
+    import pytest
+
+    for bad in ('bob\n', 'bob\r\n', 'bob\n\n'):
+        with pytest.raises(ValueError):
+            keyspace.validate_scope_slug('user', bad)
+    with pytest.raises(ValueError):
+        keyspace.obs_key('user', 'bob\n', 'claude', 'cc', 'pc1', 's1', _ID)
+    keyspace.validate_scope_slug('user', 'bob')  # still accepted
+
+
 def test_broadcast_selectors_cover_all_namespaces() -> None:
     obs_sel = zenoh.KeyExpr(keyspace.broadcast_obs_selector(_ID))
     tomb_sel = zenoh.KeyExpr(keyspace.broadcast_tomb_selector(_ID))
