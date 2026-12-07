@@ -171,6 +171,7 @@ ADR-0030.
 
 ### Security
 
+- Hardened input handling in the messaging delivery adapter.
 - Tightened docker-compose defaults.
 
 ### Fixed

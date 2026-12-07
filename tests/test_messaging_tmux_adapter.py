@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import unicodedata
 from unittest.mock import call
 from unittest.mock import patch
+
+import pytest
 
 from kioku_mesh.core.config import MessagingTmuxAdapterConfig
 from kioku_mesh.messaging.models import Message
@@ -112,7 +115,7 @@ class TestTmuxAdapterInjection:
         assert mock_run.call_count == 2
         body_call, enter_call = mock_run.call_args_list
         assert body_call == call(
-            ['tmux', 'send-keys', '-t', _PANE, _BODY],
+            ['tmux', 'send-keys', '-t', _PANE, '-l', '--', _BODY],
             check=True,
             capture_output=True,
             timeout=5,
@@ -125,6 +128,28 @@ class TestTmuxAdapterInjection:
         )
         # Confirm the sleep between the two send-keys calls occurred.
         mock_sleep.assert_called_with(0.3)
+
+    def test_body_sent_literally_with_end_of_options(self) -> None:
+        """Body is passed with -l and -- so key names / leading '-' stay plain text."""
+        for body in ('C-c', '- item one', 'Escape'):
+            with (
+                patch('kioku_mesh.messaging.tmux_adapter.subprocess.run') as mock_run,
+                patch('kioku_mesh.messaging.tmux_adapter.time.sleep'),
+            ):
+                assert try_inject(_msg(body=body), _PANE, _cfg()) is True
+            argv = mock_run.call_args_list[0].args[0]
+            assert argv[:6] == ['tmux', 'send-keys', '-t', _PANE, '-l', '--']
+            assert argv[6] == body
+
+    def test_control_characters_are_neutralized(self) -> None:
+        """Newlines / ESC / C0, DEL and C1 control chars (Unicode Cc) are not forwarded."""
+        with (
+            patch('kioku_mesh.messaging.tmux_adapter.subprocess.run') as mock_run,
+            patch('kioku_mesh.messaging.tmux_adapter.time.sleep'),
+        ):
+            assert try_inject(_msg(body='a\nb\x1b[0mc\x03'), _PANE, _cfg()) is True
+        sent = mock_run.call_args_list[0].args[0][-1]
+        assert not any(unicodedata.category(ch) == 'Cc' for ch in sent)
 
     def test_inject_failure_retries_then_drops(self) -> None:
         """subprocess.run always fails → one retry, then drop + logging.error."""
@@ -161,3 +186,21 @@ class TestTmuxAdapterInjection:
         assert not hasattr(_adapter_module, 'ack_message'), (
             'tmux_adapter must not import or expose ack_message (注入 ≠ ack)'
         )
+
+
+class TestSanitizeBody:
+    """_sanitize_body replaces every Unicode Cc character (C0, DEL, C1)."""
+
+    @pytest.mark.parametrize('ch', ['\x00', '\x1b', '\x7f', '\u0080', '\u009b', '\u009f'])
+    def test_cc_chars_become_space(self, ch: str) -> None:
+        assert _adapter_module._sanitize_body(f'A{ch}B') == 'A B'
+
+    def test_c1_csi_is_neutralized(self) -> None:
+        assert _adapter_module._sanitize_body('A\u009b31mB') == 'A 31mB'
+
+    @pytest.mark.parametrize(
+        'text',
+        ['こんにちは世界', 'ＡＢＣ１２３', 'e\u0301', 'é', '😀', '👨\u200d👩\u200d👧', 'hello world'],
+    )
+    def test_ordinary_text_unchanged(self, text: str) -> None:
+        assert _adapter_module._sanitize_body(text) == text

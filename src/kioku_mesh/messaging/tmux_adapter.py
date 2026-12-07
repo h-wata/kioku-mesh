@@ -10,6 +10,7 @@ import logging
 import subprocess
 import time
 from typing import TYPE_CHECKING
+import unicodedata
 
 from .limits import check_body_size
 from .limits import MessageBodyTooLarge
@@ -21,6 +22,15 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 
 
+def _sanitize_body(body: str) -> str:
+    """Replace Unicode Cc control characters with a space.
+
+    Covers C0 (newline, ESC, ...), DEL and C1 (U+0080-U+009F, e.g. 8-bit CSI U+009B).
+    Cf (ZWJ, variation selectors, bidi marks) is kept so ordinary text is not broken.
+    """
+    return ''.join(' ' if unicodedata.category(ch) == 'Cc' else ch for ch in body)
+
+
 def _inject_to_pane(pane_id: str, body: str) -> bool:
     """Send body text then Enter into the specified tmux pane.
 
@@ -29,7 +39,7 @@ def _inject_to_pane(pane_id: str, body: str) -> bool:
     """
     try:
         subprocess.run(
-            ['tmux', 'send-keys', '-t', pane_id, body],
+            ['tmux', 'send-keys', '-t', pane_id, '-l', '--', _sanitize_body(body)],
             check=True,
             capture_output=True,
             timeout=5,
