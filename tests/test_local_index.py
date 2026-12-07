@@ -3824,3 +3824,104 @@ def test_search_reference_prefix_filter(tmp_path: Path) -> None:
         assert ids(session_id='s', references=['squad:task:pj2/T1']) == {other.observation_id}
     finally:
         idx.close()
+
+
+# ---------------------------------------------------------------------------
+# Replicated-entry tier check on the rebuild / repair scan paths
+# ---------------------------------------------------------------------------
+
+
+class _KeyedSession:
+    """Fake session whose replies carry explicit keys (obs selector vs tomb selector)."""
+
+    def __init__(self, obs_replies: list[tuple[str, str]], tomb_replies: list[tuple[str, str]]) -> None:
+        self._obs = [_FakeReply(payload, key) for key, payload in obs_replies]
+        self._tomb = [_FakeReply(payload, key) for key, payload in tomb_replies]
+
+    def get(self, key_expr: str, **kwargs: object) -> list[_FakeReply]:  # noqa: ARG002
+        if '/obs/' in key_expr:
+            return self._obs
+        if '/tomb/' in key_expr:
+            return self._tomb
+        return []
+
+
+def _mk_private_obs(content: str, *, project: str = 'tier') -> Observation:
+    obs = _mk_obs(content, project=project)
+    obs.visibility = 'user'
+    obs.scope_id = 'alice'
+    return obs
+
+
+def _as_mesh_copy(obs: Observation, content: str) -> Observation:
+    """Return a mesh-tier payload with the id of ``obs`` and different content."""
+    copy = Observation.from_json(obs.to_json())
+    copy.content = content
+    copy.visibility = 'mesh'
+    copy.scope_id = ''
+    return copy
+
+
+def _tier_scan(private: Observation) -> tuple[_KeyedSession, Observation, Observation, Observation]:
+    """Build a scan mixing one legitimate entry with entries whose key and payload disagree.
+
+    Returns ``(session, legit, mismatched, marker_mismatched)``. ``private``
+    itself is not in the scan; only a mesh-tier copy of its id is, plus a
+    mesh-tier tombstone for its id.
+    """
+    legit = _mk_obs('legit mesh entry', project='tier')
+    foreign = _as_mesh_copy(private, 'foreign copy')
+    # Payload says user/alice, key says mesh.
+    mismatched = _mk_private_obs('payload tier differs from key')
+    # Obs payload under a tomb-marker key that the obs selector still matches.
+    marker_mismatched = _mk_obs('obs payload under tomb marker', project='tier')
+    marker_key = marker_mismatched.tombstone_key_expr().replace('/tomb/claude/', '/tomb/obs/', 1)
+    session = _KeyedSession(
+        [
+            (legit.key_expr, legit.to_json()),
+            (foreign.key_expr, foreign.to_json()),
+            (_as_mesh_copy(mismatched, mismatched.content).key_expr, mismatched.to_json()),
+            (marker_key, marker_mismatched.to_json()),
+        ],
+        [(foreign.tombstone_key_expr(), Tombstone(observation_id=private.observation_id).to_json())],
+    )
+    return session, legit, mismatched, marker_mismatched
+
+
+def _assert_tier_scan_applied(idx: LocalIndex, private: Observation, legit: Observation, *others: Observation) -> None:
+    row = idx.find_by_id(private.observation_id)
+    assert row is not None, 'row in another tier must not be tombstoned by a foreign-tier tomb'
+    assert row.content == 'private original', 'row in another tier must not be overwritten'
+    assert idx.find_by_id(legit.observation_id) is not None, 'a consistent entry is still ingested'
+    for obs in others:
+        assert idx.find_by_id(obs.observation_id, include_deleted=True) is None
+
+
+def test_rebuild_from_zenoh_skips_entries_whose_key_tier_disagrees(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'rebuild_tier.db'))
+    try:
+        private = _mk_private_obs('private original')
+        idx.upsert(private)
+        session, legit, mismatched, marker = _tier_scan(private)
+        # Keep the private row in the scan too, so rebuild does not shadow it.
+        session._obs.insert(0, _FakeReply(private.to_json(), private.key_expr))  # noqa: SLF001
+
+        idx.rebuild_from_zenoh(session)
+
+        _assert_tier_scan_applied(idx, private, legit, mismatched, marker)
+    finally:
+        idx.close()
+
+
+def test_repair_from_zenoh_skips_entries_whose_key_tier_disagrees(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'repair_tier.db'))
+    try:
+        private = _mk_private_obs('private original')
+        idx.upsert(private)
+        session, legit, mismatched, marker = _tier_scan(private)
+
+        idx.repair_from_zenoh(session)
+
+        _assert_tier_scan_applied(idx, private, legit, mismatched, marker)
+    finally:
+        idx.close()

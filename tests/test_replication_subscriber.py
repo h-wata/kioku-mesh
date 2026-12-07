@@ -79,7 +79,7 @@ def _storage_has(key: str) -> bool:
     return storage_has(store.get_session(), key)
 
 
-def _mk_obs(content: str, *, project: str = 'sub-test') -> Observation:
+def _mk_obs(content: str, *, project: str = 'sub-test', visibility: str = 'mesh', scope_id: str = '') -> Observation:
     return Observation(
         content=content,
         project=project,
@@ -87,7 +87,8 @@ def _mk_obs(content: str, *, project: str = 'sub-test') -> Observation:
         client_id='test-client',
         pc_id='test-pc',
         session_id='test-session',
-        visibility='mesh',
+        visibility=visibility,
+        scope_id=scope_id,
     )
 
 
@@ -881,8 +882,11 @@ def test_subscriber_picks_up_tiered_namespace_puts(single_zenohd: Any) -> None:
 
     cases = [
         ('mem/mesh', _mk_obs('tiered mesh obs', project='sub-tiered')),
-        ('mem/user/hwata', _mk_obs('tiered user obs', project='sub-tiered')),
-        ('mem/team/kioku-mesh', _mk_obs('tiered team obs', project='sub-tiered')),
+        ('mem/user/hwata', _mk_obs('tiered user obs', project='sub-tiered', visibility='user', scope_id='hwata')),
+        (
+            'mem/team/kioku-mesh',
+            _mk_obs('tiered team obs', project='sub-tiered', visibility='team', scope_id='kioku-mesh'),
+        ),
     ]
     remote = _remote_session(single_zenohd.endpoint)
     try:
@@ -897,7 +901,7 @@ def test_subscriber_picks_up_tiered_namespace_puts(single_zenohd: Any) -> None:
 def test_subscriber_mirrors_tiered_namespace_delete(single_zenohd: Any) -> None:
     """ADR-0019 Phase A: a DELETE on a tiered key purges the matching index row."""
     idx = store.get_index()
-    obs = _mk_obs('tiered delete target', project='sub-tiered-del')
+    obs = _mk_obs('tiered delete target', project='sub-tiered-del', visibility='user', scope_id='hwata')
     idx.upsert(obs)
     assert obs.observation_id in {r.observation_id for r in idx.search(project='sub-tiered-del')}
 
@@ -909,10 +913,43 @@ def test_subscriber_mirrors_tiered_namespace_delete(single_zenohd: Any) -> None:
         remote.close()
 
 
+def test_subscriber_ignores_samples_whose_key_tier_disagrees_with_the_row(single_zenohd: Any) -> None:
+    """Replicated-entry tier check: PUT/DELETE under another tier or marker must not touch a row."""
+    idx = store.get_index()
+    assert not idx.disabled
+
+    private = _mk_obs('private original', project='sub-tier', visibility='user', scope_id='alice')
+    idx.upsert(private)
+    foreign = Observation.from_json(private.to_json())
+    foreign.content = 'foreign overwrite'
+    foreign.visibility = 'mesh'
+    foreign.scope_id = ''
+    mesh_key = _tiered_obs_key('mem/mesh', foreign)
+    # Marker mismatch: an obs payload published under a tomb key.
+    fake_tomb_key = _tiered_obs_key('mem/mesh', foreign).replace('/obs/', '/tomb/', 1)
+    fresh = _mk_obs('via tomb marker', project='sub-tier-fresh')
+
+    remote = _remote_session(single_zenohd.endpoint)
+    try:
+        remote.put(mesh_key, foreign.to_json())
+        remote.put(_tiered_obs_key('mem/mesh', fresh).replace('/obs/', '/tomb/', 1), fresh.to_json())
+        remote.put(fake_tomb_key, Tombstone(observation_id=private.observation_id).to_json())
+        remote.delete(mesh_key)
+        remote.delete(fake_tomb_key)
+        _barrier(remote, idx, 'tier-mismatch')
+    finally:
+        remote.close()
+
+    row = idx.find_by_id(private.observation_id)
+    assert row is not None, 'row in another tier must survive foreign DELETE'
+    assert row.content == 'private original', 'row in another tier must not be overwritten or tombstoned'
+    assert idx.search(project='sub-tier-fresh') == []
+
+
 def test_rebuild_indexes_tiered_namespace_rows(single_zenohd: Any) -> None:
     """ADR-0019 Phase A: the startup rebuild scan ingests tiered-namespace rows."""
-    obs = _mk_obs('tiered rebuild obs', project='rebuild-tiered')
-    tombed = _mk_obs('tiered rebuild tombed', project='rebuild-tiered')
+    obs = _mk_obs('tiered rebuild obs', project='rebuild-tiered', visibility='team', scope_id='kioku-mesh')
+    tombed = _mk_obs('tiered rebuild tombed', project='rebuild-tiered', visibility='team', scope_id='kioku-mesh')
     tomb = Tombstone(observation_id=tombed.observation_id)
 
     remote = _remote_session(single_zenohd.endpoint)

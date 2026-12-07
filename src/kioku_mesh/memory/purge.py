@@ -41,9 +41,16 @@ from types import ModuleType
 
 from ..core.keyspace import broadcast_obs_selector
 from ..core.keyspace import broadcast_tomb_selector
+from ..core.keyspace import entry_matches_key
+from ..core.keyspace import find_by_id_selector
+from ..core.keyspace import key_tier_and_marker
 from ..core.keyspace import mirror_to_obs_key
 from ..core.keyspace import mirror_to_tomb_key
 from ..core.keyspace import obs_id_from_key
+from ..core.keyspace import OBS_MARKER
+from ..core.keyspace import obs_tier
+from ..core.keyspace import select_consistent_entries
+from ..core.keyspace import TOMB_MARKER
 from ..core.models import Observation
 from ..core.models import Tombstone
 from ..core.scope import obs_read_selectors
@@ -264,6 +271,10 @@ def _scan_obs_by_pc_id(
         obs_id = payload.get('observation_id')
         if not isinstance(obs_id, str) or obs_id != key_id:
             continue
+        # Shared key tier / marker check (same as the replication subscriber).
+        payload_tier = (payload.get('visibility') or '', payload.get('scope_id') or '')
+        if not entry_matches_key(str(ok.key_expr), OBS_MARKER, obs_id, payload_tier):
+            continue
         out.append((str(ok.key_expr), obs_id, sid))
     return out
 
@@ -309,7 +320,9 @@ def execute_bulk_purge(
     for i, (obs_key, obs_id, _sid) in enumerate(matches, start=1):
         try:
             session.delete(obs_key)
-            if not idx.disabled:
+            # Shared key tier check: only drop the index row when it lives in
+            # the tier of the key just deleted, not a same-id row elsewhere.
+            if not idx.disabled and entry_matches_key(obs_key, OBS_MARKER, obs_id, idx.known_tier(obs_id)):
                 idx.physical_delete(obs_id)
             purged += 1
         except Exception as e:  # noqa: BLE001 — one bad key must not abort the sweep
@@ -532,6 +545,77 @@ def _gc_via_sqlite_index(
     return purged
 
 
+def _tomb_key_consistent(tomb_key: str, tomb: Tombstone, obs: Observation | None) -> bool:
+    """Return True when ``tomb_key`` may drive a purge of ``obs``.
+
+    Defense against a misrouted / corrupted tombstone whose key suffix
+    disagrees with its body ``observation_id``: mirroring ``tomb_key`` to
+    ``mem/obs/...`` would otherwise delete an unrelated obs. The shared key
+    tier / marker check (same as the replication subscriber) also requires
+    the tomb to sit in the tier of the observation it purges. Either way the
+    tomb is skipped conservatively — it stays, no obs is touched.
+    """
+    if tomb_key.rsplit('/', 1)[-1] != tomb.observation_id:
+        log.warning('skip tomb with key-suffix/body mismatch: key=%s body_id=%s', tomb_key, tomb.observation_id)
+        return False
+    if not entry_matches_key(tomb_key, TOMB_MARKER, tomb.observation_id, obs_tier(obs) if obs else None):
+        log.warning('skip tomb whose key tier/marker disagree with its observation: %s', tomb_key)
+        return False
+    return True
+
+
+@with_retry
+def _live_tiers_for_id(observation_id: str) -> set[tuple[str, str]]:
+    """Return the ``(visibility, scope_id)`` tiers holding a consistent live entry for ``observation_id``."""
+    session = _store().get_session()
+    tiers: set[tuple[str, str]] = set()
+    for ok in _iter_ok_replies(session, find_by_id_selector(observation_id)):
+        key = str(ok.key_expr)
+        try:
+            obs = Observation.from_json(ok.payload.to_string())
+        except Exception:  # noqa: BLE001
+            continue
+        if entry_matches_key(key, OBS_MARKER, observation_id, obs_tier(obs)):
+            tiers.add(obs_tier(obs))
+    return tiers
+
+
+def _purge_tomb_within_tier(store: ModuleType, tomb_key: str, tomb: Tombstone) -> bool:
+    """Purge ``tomb`` and its observation without widening past the tomb's tier; return True if purged.
+
+    The same id may have live entries in several tiers, which the
+    single-result lookup in the caller cannot represent. With several tiers,
+    a tomb matching none of them is skipped, and a matching one removes only
+    its own tier's keys. With one tier (or none: a true orphan) the
+    cross-namespace sweep runs as before.
+    """
+    live_tiers = _live_tiers_for_id(tomb.observation_id)
+    tomb_tier = (key_tier_and_marker(tomb_key) or ('', '', ''))[:2]
+    if live_tiers and tomb_tier not in live_tiers:
+        log.warning('skip tomb whose tier matches none of the live entries: %s', tomb_key)
+        return False
+    delete_key(tomb_key)
+    delete_key(mirror_to_obs_key(tomb_key))
+    if len(live_tiers) > 1:
+        idx = store.get_index()
+        if idx.known_tier(tomb.observation_id) == tomb_tier:
+            idx.physical_delete(tomb.observation_id)
+        return True
+    # Rolling-upgrade safety net: the obs (or replica tombs) may live
+    # under a different namespace than this tomb — e.g. a tiered obs
+    # tombstoned by an old writer under the legacy prefix. Sweep every
+    # canonical key for the id so nothing survives to resurrect on the
+    # next rebuild (Codex review on PR #179).
+    try:
+        _delete_all_keys_for_id(tomb.observation_id)
+    except Exception as e:  # noqa: BLE001 — best-effort widening of an already-issued purge
+        log.warning('gc cross-namespace sweep failed for %s: %s', tomb.observation_id, e)
+    # Mirror the purge into the SQLite sidecar so the row does not
+    # outlive the Zenoh delete.
+    store.get_index().physical_delete(tomb.observation_id)
+    return True
+
+
 def gc_expired_tombstones(
     retention_days: int = 30,
     now: datetime | None = None,
@@ -605,40 +689,17 @@ def gc_expired_tombstones(
             continue
         if deleted_dt >= cutoff:
             continue
-        # Defense against a misrouted / corrupted tombstone whose key suffix
-        # disagrees with its body ``observation_id``: mirroring ``tomb_key``
-        # to ``mem/obs/...`` would otherwise delete an unrelated obs. Skip
-        # conservatively — the tomb stays, no obs is touched.
-        key_suffix = tomb_key.rsplit('/', 1)[-1]
-        if key_suffix != tomb.observation_id:
-            log.warning(
-                'skip tomb with key-suffix/body mismatch: key=%s body_id=%s',
-                tomb_key,
-                tomb.observation_id,
-            )
+        obs = store.find_observation_by_id(tomb.observation_id)
+        if not _tomb_key_consistent(tomb_key, tomb, obs):
             continue
         if project:
-            obs = store.find_observation_by_id(tomb.observation_id)
             if obs is None:
                 log.warning('skip orphan tomb (no obs found) under project filter: %s', tomb_key)
                 continue
             if obs.project != project:
                 continue
-        obs_key = mirror_to_obs_key(tomb_key)
-        delete_key(tomb_key)
-        delete_key(obs_key)
-        # Rolling-upgrade safety net: the obs (or replica tombs) may live
-        # under a different namespace than this tomb — e.g. a tiered obs
-        # tombstoned by an old writer under the legacy prefix. Sweep every
-        # canonical key for the id so nothing survives to resurrect on the
-        # next rebuild (Codex review on PR #179).
-        try:
-            _delete_all_keys_for_id(tomb.observation_id)
-        except Exception as e:  # noqa: BLE001 — best-effort widening of an already-issued purge
-            log.warning('gc cross-namespace sweep failed for %s: %s', tomb.observation_id, e)
-        # Mirror the purge into the SQLite sidecar so the row does not
-        # outlive the Zenoh delete.
-        store.get_index().physical_delete(tomb.observation_id)
+        if not _purge_tomb_within_tier(store, tomb_key, tomb):
+            continue
         purged += 1
     return purged
 
@@ -705,7 +766,7 @@ def gc_expired_shadows(
     # Live re-verify. Conservative on transport failure: skip the whole
     # sweep so we never destroy a row whose upstream state we did not
     # actually confirm to be absent.
-    zenoh_obs_by_id: dict[str, Observation] = {}
+    scanned: list[tuple[str, Observation]] = []
     try:
         session = store.get_session()
         # ADR-0019 Phase A: re-verify against legacy + tiered namespaces so a
@@ -726,10 +787,15 @@ def gc_expired_shadows(
             if obs.observation_id != key_id:
                 continue
             if obs.observation_id in candidate_set:
-                zenoh_obs_by_id[obs.observation_id] = obs
+                scanned.append((str(reply.ok.key_expr), obs))
     except Exception as e:  # noqa: BLE001
         log.warning('gc_expired_shadows Zenoh re-verify failed, skipping sweep: %s', e)
         return (0, 0)
+
+    # Shared key tier / marker check (same as the replication subscriber): only
+    # an entry in the shadowed row's own tier may revive it.
+    consistent, _ = select_consistent_entries(scanned, [], idx.known_tier)
+    zenoh_obs_by_id = {obs.observation_id: obs for obs in consistent}
 
     purged = 0
     revived = 0

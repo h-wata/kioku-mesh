@@ -33,8 +33,13 @@ from typing import Any
 
 import zenoh
 
+from ..core.keyspace import entry_matches_key
 from ..core.keyspace import is_legacy_key
 from ..core.keyspace import obs_id_from_key
+from ..core.keyspace import OBS_MARKER
+from ..core.keyspace import obs_tier
+from ..core.keyspace import Tier
+from ..core.keyspace import TOMB_MARKER
 from ..core.models import Observation
 from ..core.models import Tombstone
 from ..core.scope import obs_read_selectors
@@ -183,6 +188,12 @@ def start_index_subscriber(session: zenoh.Session) -> list:  # noqa: C901
     if idx.disabled:
         return []
 
+    def _tier_ok(key_str: str, marker: str, obs_id: str, payload_tier: Tier | None = None) -> bool:
+        """Apply :func:`entry_matches_key` against the payload tier and the existing row's tier."""
+        if payload_tier is not None and not entry_matches_key(key_str, marker, obs_id, payload_tier):
+            return False
+        return entry_matches_key(key_str, marker, obs_id, idx.known_tier(obs_id))
+
     def on_obs(sample: Any) -> None:
         _record_sample()
         key_str = str(sample.key_expr)
@@ -196,6 +207,9 @@ def start_index_subscriber(session: zenoh.Session) -> list:  # noqa: C901
                     'index subscriber on_obs DELETE ignored (invalid obs_id in key %s)',
                     sample.key_expr,
                 )
+                return
+            if not _tier_ok(key_str, OBS_MARKER, obs_id):
+                log.debug('index subscriber on_obs DELETE ignored (tier/marker mismatch for key %s)', key_str)
                 return
             try:
                 idx.physical_delete(obs_id)
@@ -218,6 +232,9 @@ def start_index_subscriber(session: zenoh.Session) -> list:  # noqa: C901
                     sample.key_expr,
                     obs.observation_id,
                 )
+                return
+            if not _tier_ok(key_str, OBS_MARKER, obs.observation_id, obs_tier(obs)):
+                log.debug('index subscriber on_obs PUT ignored (tier/marker mismatch for key %s)', key_str)
                 return
             idx.upsert(obs)
         except json.JSONDecodeError as e:
@@ -247,6 +264,9 @@ def start_index_subscriber(session: zenoh.Session) -> list:  # noqa: C901
                     sample.key_expr,
                 )
                 return
+            if not _tier_ok(key_str, TOMB_MARKER, obs_id):
+                log.debug('index subscriber on_tomb DELETE ignored (tier/marker mismatch for key %s)', key_str)
+                return
             try:
                 idx.physical_delete(obs_id)
             except Exception as e:  # noqa: BLE001
@@ -264,6 +284,9 @@ def start_index_subscriber(session: zenoh.Session) -> list:  # noqa: C901
                     sample.key_expr,
                     tomb.observation_id,
                 )
+                return
+            if not _tier_ok(key_str, TOMB_MARKER, tomb.observation_id):
+                log.debug('index subscriber on_tomb PUT ignored (tier/marker mismatch for key %s)', key_str)
                 return
             idx.mark_deleted(tomb.observation_id, tomb.deleted_at)
         except json.JSONDecodeError as e:

@@ -226,6 +226,10 @@ ADR-0030.
   `~/.config/kioku-mesh/config.yaml` に `user_id` が設定済みの環境で必ず失敗して
   いた問題を修正した。`XDG_CONFIG_HOME` を一時ディレクトリに隔離するようにした。
 
+### Security
+
+- Check tier on replicated entries.
+
 ### Upgrade notes for v1.3
 
 - **部分適用は自己修復しない。** key expression の異なる storage は別の replica group に

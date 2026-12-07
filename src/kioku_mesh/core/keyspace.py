@@ -21,7 +21,13 @@ Write paths still emit legacy keys only; visibility-aware key *building*
 lands in Phase B and will live here as well.
 """
 
+from collections.abc import Callable
+from collections.abc import Iterable
+import logging
 import re
+from typing import Any
+
+log = logging.getLogger(__name__)
 
 OBS_MARKER = 'obs'
 TOMB_MARKER = 'tomb'
@@ -204,3 +210,92 @@ def obs_id_from_key(key_expr: str) -> str | None:
         return None
     obs_id = parts[-1]
     return obs_id if _is_obs_id(obs_id) else None
+
+
+def key_tier_and_marker(key_expr: str) -> tuple[str, str, str] | None:
+    """Return ``(visibility, scope_id, marker)`` for a canonical key, else ``None``.
+
+    Built on :func:`obs_id_from_key`, so only canonical shapes are accepted.
+    ``visibility`` is ``''`` for legacy keys, ``scope_id`` is ``''`` for the
+    legacy and ``mesh`` tiers, and ``marker`` is ``obs`` or ``tomb``.
+    """
+    if obs_id_from_key(key_expr) is None:
+        return None
+    parts = key_expr.split('/')
+    if parts[1] in (OBS_MARKER, TOMB_MARKER):
+        return '', '', parts[1]
+    if parts[1] in _UNSCOPED_TIERS:
+        return parts[1], '', parts[2]
+    return parts[1], parts[2], parts[3]
+
+
+Tier = tuple[str, str]  # (visibility, scope_id)
+
+
+def entry_matches_key(key_expr: str, marker: str, observation_id: str, tier: Tier | None = None) -> bool:
+    """Return True when a replicated entry is consistent with the key it arrived under.
+
+    The single check every replicated read path applies (subscriber, rebuild,
+    repair, fallback search / find, gc re-verify, bulk purge): the key must be
+    canonical, carry ``marker`` (``obs`` / ``tomb``) and end in
+    ``observation_id``; when ``tier`` (``(visibility, scope_id)``) is given —
+    the payload's own tier for an observation, or the tier of the row a
+    tombstone / delete would act on — the key's tier must equal it.
+    """
+    parsed = key_tier_and_marker(key_expr)
+    if parsed is None or parsed[2] != marker or obs_id_from_key(key_expr) != observation_id:
+        return False
+    return tier is None or parsed[:2] == tier
+
+
+def obs_tier(obs: Any) -> Tier:
+    """Return ``(visibility, scope_id)`` of an Observation-like object."""
+    return obs.visibility, obs.scope_id
+
+
+def select_consistent_entries(
+    obs_entries: Iterable[tuple[str, Any]],
+    tomb_entries: Iterable[tuple[str, Any]],
+    known_tier: Callable[[str], Tier | None],
+) -> tuple[list[Any], list[Any]]:
+    """Filter scanned ``(key, Observation)`` / ``(key, Tombstone)`` pairs with :func:`entry_matches_key`.
+
+    - An observation is kept only when its key matches its own payload tier
+      and, if ``known_tier(id)`` names a tier (the local index row), that tier.
+    - When one id is seen under several tiers and nothing local decides
+      between them, the id is dropped: the scan cannot tell which one is real.
+    - A tombstone is kept only when its key carries the ``tomb`` marker and
+      its tier matches the tier of the observation it would delete (known
+      locally or from this scan). A tombstone whose observation is unknown
+      everywhere has nothing to act on and is kept as before.
+
+    Returns ``(observations, tombstones)``; duplicates of one id in one tier
+    collapse to the last reply, matching the existing last-writer-wins scans.
+    """
+    by_id: dict[str, dict[Tier, Any]] = {}
+    for key, obs in obs_entries:
+        if not entry_matches_key(key, OBS_MARKER, obs.observation_id, obs_tier(obs)):
+            log.debug('skip replicated obs whose key disagrees with its payload: %s', key)
+            continue
+        local = known_tier(obs.observation_id)
+        if local is not None and obs_tier(obs) != local:
+            log.debug('skip replicated obs whose tier differs from the local row: %s', key)
+            continue
+        by_id.setdefault(obs.observation_id, {})[obs_tier(obs)] = obs
+    observations: list[Any] = []
+    scanned_tier: dict[str, Tier] = {}
+    for obs_id, tiers in by_id.items():
+        if len(tiers) != 1:
+            log.warning('skip observation %s seen under several tiers: %s', obs_id, sorted(tiers))
+            continue
+        ((tier, obs),) = tiers.items()
+        scanned_tier[obs_id] = tier
+        observations.append(obs)
+    tombstones: list[Any] = []
+    for key, tomb in tomb_entries:
+        target = known_tier(tomb.observation_id) or scanned_tier.get(tomb.observation_id)
+        if not entry_matches_key(key, TOMB_MARKER, tomb.observation_id, target):
+            log.debug('skip replicated tomb whose key disagrees with its target: %s', key)
+            continue
+        tombstones.append(tomb)
+    return observations, tombstones

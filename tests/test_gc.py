@@ -893,3 +893,140 @@ def test_cli_gc_runs_rebuild_then_sweep_for_stale_row(single_zenohd: Any) -> Non
     # Single CLI invocation did rebuild → shadow → re-verify → purge.
     assert idx.find_by_id(stale.observation_id, include_deleted=True) is None
     assert idx.find_by_id(surviving.observation_id) is not None
+
+
+# ---------------------------------------------------------------------------
+# Replicated-entry tier check on the gc / bulk-purge paths
+# ---------------------------------------------------------------------------
+
+
+def _mk_private_obs(content: str, *, project: str = 'gc-tier', pc_id: str = 'gc-pc') -> Observation:
+    obs = _mk_obs(content, project=project)
+    obs.visibility = 'user'
+    obs.scope_id = 'alice'
+    obs.pc_id = pc_id
+    return obs
+
+
+def _mesh_copy(obs: Observation, content: str) -> Observation:
+    copy = Observation.from_json(obs.to_json())
+    copy.content = content
+    copy.visibility = 'mesh'
+    copy.scope_id = ''
+    return copy
+
+
+def _put_stored(key: str, payload: str) -> None:
+    session = store.get_session()
+    session.put(key, payload)
+    wait_until(lambda: storage_has(session, key), f'zenoh storage to hold {key}')
+
+
+def test_gc_expired_shadows_does_not_revive_from_foreign_tier(single_zenohd: Any) -> None:  # noqa: ARG001
+    """A same-id entry in another tier must not revive (overwrite) a shadowed row."""
+    private = _mk_private_obs('private original')
+    idx = store.get_index()
+    idx.upsert(private)
+    aged = (datetime.now(timezone.utc) - timedelta(days=60)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    idx.mark_shadowed_missing(private.observation_id, aged)
+    foreign = _mesh_copy(private, 'foreign copy')
+    _put_stored(foreign.key_expr, foreign.to_json())
+
+    _purged, revived = store.gc_expired_shadows(retention_days=30, project='gc-tier')
+
+    assert revived == 0
+    row = idx.find_by_id(private.observation_id, include_deleted=True)
+    assert row is None or row.content == 'private original'
+
+
+def test_gc_expired_tombstones_ignores_tomb_from_foreign_tier(single_zenohd: Any) -> None:  # noqa: ARG001
+    """An aged tomb under another tier must not purge a row of the same id."""
+    private = _mk_private_obs('private original')
+    idx = store.get_index()
+    idx.upsert(private)
+    foreign = _mesh_copy(private, 'foreign copy')
+    aged = (datetime.now(timezone.utc) - timedelta(days=60)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    tomb = Tombstone(observation_id=private.observation_id, deleted_at=aged)
+    _put_stored(foreign.tombstone_key_expr(), tomb.to_json())
+
+    purge.gc_expired_tombstones(retention_days=30, only_ids={private.observation_id})
+
+    row = idx.find_by_id(private.observation_id, include_deleted=True)
+    assert row is not None and row.content == 'private original'
+
+
+def test_bulk_purge_keeps_index_row_of_another_tier(single_zenohd: Any) -> None:  # noqa: ARG001
+    """Purging a mesh entry by pc_id must not drop the index row of a same-id entry in another tier."""
+    pc = 'e' * 32
+    private = _mk_private_obs('private original', pc_id=pc)
+    idx = store.get_index()
+    idx.upsert(private)
+    foreign = _mesh_copy(private, 'foreign copy')
+    _put_stored(foreign.key_expr, foreign.to_json())
+
+    store.bulk_purge_by_pc_id(pc, execute=True)
+
+    row = idx.find_by_id(private.observation_id, include_deleted=True)
+    assert row is not None and row.content == 'private original'
+
+
+# ---------------------------------------------------------------------------
+# Tombstone gc when one id has live entries in several tiers
+# ---------------------------------------------------------------------------
+
+
+def _aged_tomb(obs: Observation) -> Tombstone:
+    aged = (datetime.now(timezone.utc) - timedelta(days=60)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    return Tombstone(observation_id=obs.observation_id, deleted_at=aged)
+
+
+def _two_tier_entries() -> tuple[Observation, Observation]:
+    private = _mk_private_obs('private original')
+    mesh = _mesh_copy(private, 'mesh copy')
+    _put_stored(private.key_expr, private.to_json())
+    _put_stored(mesh.key_expr, mesh.to_json())
+    return private, mesh
+
+
+def test_gc_tombstone_keeps_other_tier_entry_when_id_is_ambiguous(single_zenohd: Any) -> None:  # noqa: ARG001
+    """A mesh tomb may purge the mesh entry but never the same-id entry in another tier."""
+    private, mesh = _two_tier_entries()
+    _put_stored(mesh.tombstone_key_expr(), _aged_tomb(mesh).to_json())
+
+    purge.gc_expired_tombstones(retention_days=30, only_ids={private.observation_id})
+
+    sess = store.get_session()
+    assert storage_has(sess, private.key_expr), 'entry in another tier must survive'
+
+
+def test_gc_tombstone_skips_when_tomb_tier_matches_no_entry(single_zenohd: Any) -> None:  # noqa: ARG001
+    """A tomb whose tier matches none of several live entries purges nothing."""
+    private, mesh = _two_tier_entries()
+    team = _mesh_copy(private, 'team tomb')
+    team.visibility, team.scope_id = 'team', 'kioku-mesh'
+    tomb_key = team.tombstone_key_expr()
+    _put_stored(tomb_key, _aged_tomb(team).to_json())
+
+    purged = purge.gc_expired_tombstones(retention_days=30, only_ids={private.observation_id})
+
+    sess = store.get_session()
+    assert purged == 0
+    assert storage_has(sess, private.key_expr)
+    assert storage_has(sess, mesh.key_expr)
+    assert storage_has(sess, tomb_key)
+
+
+def test_gc_tombstone_still_purges_matching_tier_and_true_orphan(single_zenohd: Any) -> None:  # noqa: ARG001
+    """Unambiguous cases are unchanged: tier-matching tomb purges entry, tomb with no entry anywhere is swept."""
+    matched = _mk_obs('matched tier', project='gc-tier-ok')
+    store.put_observation(matched)
+    _put_stored(matched.tombstone_key_expr(), _aged_tomb(matched).to_json())
+    orphan = _mk_obs('orphan tomb', project='gc-tier-ok')
+    _put_stored(orphan.tombstone_key_expr(), _aged_tomb(orphan).to_json())
+
+    purged = purge.gc_expired_tombstones(retention_days=30, only_ids={matched.observation_id, orphan.observation_id})
+
+    sess = store.get_session()
+    assert purged == 2
+    wait_until(lambda: not storage_has(sess, matched.key_expr), 'matched obs to be purged')
+    wait_until(lambda: not storage_has(sess, orphan.tombstone_key_expr()), 'orphan tomb to be purged')

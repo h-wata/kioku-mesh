@@ -378,19 +378,18 @@ def test_resolve_rejects_malformed_scope_slug(monkeypatch: pytest.MonkeyPatch) -
             config.resolve_write_visibility('user')
 
 
-def test_gc_sweeps_tiered_obs_under_legacy_tombstone(single_zenohd: Any) -> None:
-    """Rolling-upgrade resurrection guard (Codex P1 on PR #179).
+def test_gc_ignores_legacy_tombstone_for_tiered_obs(single_zenohd: Any) -> None:
+    """A tombstone under the legacy namespace does not purge a tiered observation.
 
-    An old (pre-Phase-B) peer deleting a tiered observation emits the
-    tombstone under the LEGACY namespace (its Observation lacks the
-    visibility field, so the mirror lands at mem/tomb/...). Retention gc
-    must still sweep the real tiered obs key — otherwise the next rebuild
-    resurrects the deleted observation.
+    Before the shared key tier check, retention gc let a legacy tomb (written
+    by a pre-Phase-B peer) sweep the tiered obs of the same id (Codex P1 on
+    PR #179). Legacy writers are gone since v1.0 (ADR-0029), and a tomb in
+    one tier must not purge an observation in another, so the legacy tomb is
+    now skipped and the tiered observation stays.
     """
     obs = _mk_user_obs('tiered obs, legacy tomb', project='visw-mixed')
     store.put_observation(obs)
 
-    # Simulate the old writer: same identity, but the legacy tomb key.
     legacy_tomb_key = f'mem/tomb/{obs.agent_family}/{obs.client_id}/{obs.pc_id}/{obs.session_id}/{obs.observation_id}'
     aged = datetime.now(timezone.utc) - timedelta(days=60)
     tomb = Tombstone(
@@ -402,15 +401,8 @@ def test_gc_sweeps_tiered_obs_under_legacy_tombstone(single_zenohd: Any) -> None
     sess.put(legacy_tomb_key, tomb.to_json())
     wait_until(lambda: storage_has(sess, legacy_tomb_key), f'{legacy_tomb_key} to be readable from the router')
 
-    purged = store.gc_expired_tombstones(retention_days=30)
-    assert purged >= 1
+    purged = store.gc_expired_tombstones(retention_days=30, only_ids={obs.observation_id})
+    assert purged == 0
 
-    obs_expr = f'mem/**/obs/**/{obs.observation_id}'
-    wait_until(lambda: storage_missing(sess, obs_expr), f'{obs_expr} to be swept by gc')
-
-    leftover = [str(r.ok.key_expr) for r in sess.get(obs_expr, timeout=2.0) if r.ok]
-    assert leftover == [], f'tiered obs must not survive a legacy-tomb gc: {leftover}'
-
-    # No resurrection: a fresh rebuild must not bring the observation back.
-    store._reset_index()
-    assert store.search_observations(project='visw-mixed') == []
+    assert storage_has(sess, obs.key_expr), 'tiered obs must survive a legacy-tier tomb'
+    assert store.find_observation_by_id(obs.observation_id) is not None

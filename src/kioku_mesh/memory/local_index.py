@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import dataclasses
+import json
 import logging
 import os
 from pathlib import Path
@@ -40,6 +41,8 @@ from typing import Callable, Iterator
 from ..core.identity import state_dir
 from ..core.keyspace import is_legacy_key
 from ..core.keyspace import obs_id_from_key
+from ..core.keyspace import select_consistent_entries
+from ..core.keyspace import Tier
 from ..core.models import Observation
 from ..core.models import Tombstone
 from ..core.project_alias import normalize_project_filter
@@ -1523,6 +1526,40 @@ class LocalIndex:
             log.warning('LocalIndex.find_by_id malformed payload for %s: %s', observation_id, e)
             return None
 
+    def known_tier(self, observation_id: str) -> Tier | None:
+        """Return ``(visibility, scope_id)`` of the row for ``observation_id``, or None.
+
+        Includes tombstoned and shadowed rows. None when there is no row or
+        the row carries no observation payload (orphan tombstone placeholder).
+        """
+        return self._known_tiers([observation_id]).get(observation_id)
+
+    def _known_tiers(self, observation_ids: list[str] | None = None) -> dict[str, Tier]:
+        """Map observation_id to the tier recorded in its payload (all rows when ids is None)."""
+        if self._disabled or self._conn is None:
+            return {}
+        sql = 'SELECT observation_id, payload_json FROM obs_index'
+        params: list[str] = []
+        if observation_ids is not None:
+            sql += f' WHERE observation_id IN ({",".join("?" for _ in observation_ids)})'  # noqa: S608
+            params = list(observation_ids)
+        with self._lock:
+            try:
+                rows = self._conn.execute(sql, params).fetchall()
+            except sqlite3.Error as e:
+                log.warning('LocalIndex._known_tiers failed: %s', e)
+                return {}
+        tiers: dict[str, Tier] = {}
+        for obs_id, payload_json in rows:
+            if not payload_json:
+                continue
+            try:
+                payload = json.loads(payload_json)
+            except ValueError:
+                continue
+            tiers[obs_id] = (payload.get('visibility') or '', payload.get('scope_id') or '')
+        return tiers
+
     def row_count(self) -> int:
         """Return the total row count, including tombstoned and shadowed rows."""
         if self._disabled or self._conn is None:
@@ -1613,7 +1650,7 @@ class LocalIndex:
         if self._disabled or self._conn is None:
             return RebuildStats()
 
-        obs_list: list[Observation] = []
+        obs_entries: list[tuple[str, Observation]] = []
         for reply in _iter_replies_over(session, obs_read_selectors(), timeout=30.0):
             if reply.ok:
                 key_str = str(reply.ok.key_expr)
@@ -1640,9 +1677,9 @@ class LocalIndex:
                         obs.observation_id,
                     )
                     continue
-                obs_list.append(obs)
+                obs_entries.append((key_str, obs))
 
-        tomb_ids: dict[str, str] = {}
+        tomb_entries: list[tuple[str, Tombstone]] = []
         for reply in _iter_replies_over(session, tomb_read_selectors(), timeout=30.0):
             if reply.ok:
                 key_str = str(reply.ok.key_expr)
@@ -1666,7 +1703,11 @@ class LocalIndex:
                         tomb.observation_id,
                     )
                     continue
-                tomb_ids[tomb.observation_id] = tomb.deleted_at
+                tomb_entries.append((key_str, tomb))
+
+        # Shared key tier / marker check (same as the replication subscriber).
+        obs_list, tombs = select_consistent_entries(obs_entries, tomb_entries, self._known_tiers().get)
+        tomb_ids = {tomb.observation_id: tomb.deleted_at for tomb in tombs}
 
         return self._rebuild_from_observations(obs_list, tomb_ids, mark_missing_shadowed=True)
 
@@ -1862,8 +1903,8 @@ class LocalIndex:
         self._record_repair_started(mode, stats.started_at)
         started_monotonic = time.monotonic()
         try:
-            obs_list = self._scan_obs(session, should_stop) if mode == REPAIR_MODE_FULL else []
-            tomb_ids = self._scan_tombs(session, should_stop)
+            obs_entries = self._scan_obs(session, should_stop) if mode == REPAIR_MODE_FULL else []
+            tomb_entries = self._scan_tombs(session, should_stop)
         except ScanCancelled as e:
             log.info('repair_from_zenoh %s cancelled: %s', mode, e)
             stats.failure_class = type(e).__name__
@@ -1872,8 +1913,11 @@ class LocalIndex:
             self._record_repair_failure(mode, e)
             stats.failure_class = type(e).__name__
             raise
-        stats.scanned_obs = len(obs_list)
-        stats.scanned_tomb = len(tomb_ids)
+        stats.scanned_obs = len(obs_entries)
+        stats.scanned_tomb = len({tomb.observation_id for _, tomb in tomb_entries})
+        # Shared key tier / marker check (same as the replication subscriber).
+        obs_list, tombs = select_consistent_entries(obs_entries, tomb_entries, self._known_tiers().get)
+        tomb_ids = {tomb.observation_id: tomb.deleted_at for tomb in tombs}
         stats.completed_at = _now_iso()
         duration_ms = int((time.monotonic() - started_monotonic) * 1000)
         try:
@@ -1884,9 +1928,11 @@ class LocalIndex:
             raise
         return stats
 
-    def _scan_obs(self, session: object, should_stop: Callable[[], bool] | None = None) -> list[Observation]:
-        """Collect every observation visible in Zenoh, or raise."""
-        obs_list: list[Observation] = []
+    def _scan_obs(
+        self, session: object, should_stop: Callable[[], bool] | None = None
+    ) -> list[tuple[str, Observation]]:
+        """Collect ``(key, observation)`` for every observation visible in Zenoh, or raise."""
+        obs_list: list[tuple[str, Observation]] = []
         for ok in collect_ok_replies_over(session, obs_read_selectors(), timeout=30.0, should_stop=should_stop):
             key_str = str(ok.key_expr)
             key_id = self._repair_key_id(key_str, 'obs')
@@ -1898,12 +1944,14 @@ class LocalIndex:
                 raise RepairScanError(f'malformed obs payload for {key_str}: {e}') from e
             if obs.observation_id != key_id:
                 raise RepairScanError(f'obs key/payload id mismatch: key={key_str} payload_id={obs.observation_id}')
-            obs_list.append(obs)
+            obs_list.append((key_str, obs))
         return obs_list
 
-    def _scan_tombs(self, session: object, should_stop: Callable[[], bool] | None = None) -> dict[str, str]:
-        """Collect every tombstone visible in Zenoh, or raise."""
-        tomb_ids: dict[str, str] = {}
+    def _scan_tombs(
+        self, session: object, should_stop: Callable[[], bool] | None = None
+    ) -> list[tuple[str, Tombstone]]:
+        """Collect ``(key, tombstone)`` for every tombstone visible in Zenoh, or raise."""
+        tomb_entries: list[tuple[str, Tombstone]] = []
         for ok in collect_ok_replies_over(session, tomb_read_selectors(), timeout=30.0, should_stop=should_stop):
             key_str = str(ok.key_expr)
             key_id = self._repair_key_id(key_str, 'tomb')
@@ -1915,8 +1963,8 @@ class LocalIndex:
                 raise RepairScanError(f'malformed tomb payload for {key_str}: {e}') from e
             if tomb.observation_id != key_id:
                 raise RepairScanError(f'tomb key/payload id mismatch: key={key_str} payload_id={tomb.observation_id}')
-            tomb_ids[tomb.observation_id] = tomb.deleted_at
-        return tomb_ids
+            tomb_entries.append((key_str, tomb))
+        return tomb_entries
 
     @staticmethod
     def _repair_key_id(key_str: str, kind: str) -> str | None:

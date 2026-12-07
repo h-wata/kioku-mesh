@@ -35,8 +35,11 @@ def _ok_reply(obs: Observation) -> SimpleNamespace:
 
     ``key_expr`` is a plain canonical key string because the read paths
     validate ``str(ok.key_expr)`` against the keyspace parser before
-    ingesting the payload (PR #177 Codex review).
+    ingesting the payload (PR #177 Codex review). The payload tier must
+    match the mesh-tier key, so an un-tiered ``obs`` is moved to ``mesh``.
     """
+    if not obs.visibility:
+        obs.visibility = 'mesh'
     ok = SimpleNamespace(
         key_expr=f'mem/mesh/obs/fake/k/p/s/{obs.observation_id}',
         payload=SimpleNamespace(to_string=lambda o=obs: o.to_json()),
@@ -1004,3 +1007,75 @@ def test_facade_reexports_are_plain_aliases() -> None:
         assert transport._open_session is original, 'store assignment must not reach transport'
     finally:
         store._open_session = original
+
+
+def _keyed_reply(key: str, payload: str) -> SimpleNamespace:
+    ok = SimpleNamespace(key_expr=key, payload=SimpleNamespace(to_string=lambda p=payload: p))
+    return SimpleNamespace(ok=ok, err=None)
+
+
+def _tier_obs(content: str, *, visibility: str = 'mesh', scope_id: str = '') -> Observation:
+    return Observation(
+        content=content,
+        project='tier-fallback',
+        agent_family='fam',
+        client_id='cli',
+        pc_id='pc',
+        session_id='sess',
+        visibility=visibility,
+        scope_id=scope_id,
+    )
+
+
+def _mesh_key(obs: Observation, marker: str = 'obs') -> str:
+    return f'mem/mesh/{marker}/fam/cli/pc/sess/{obs.observation_id}'
+
+
+def test_search_via_zenoh_skips_entries_whose_key_tier_disagrees(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fallback search returns only entries whose key tier/marker match the payload."""
+    legit = _tier_obs('legit')
+    mismatched = _tier_obs('payload tier differs from key', visibility='user', scope_id='alice')
+    marker = _tier_obs('obs payload under tomb marker')
+    private = _tier_obs('private, foreign tomb', visibility='user', scope_id='alice')
+    fake = _FakeSession(
+        [
+            # A tomb under the mesh tier must not hide the user-tier row.
+            [_keyed_reply(_mesh_key(private, 'tomb'), '{}')],
+            [
+                _keyed_reply(_mesh_key(legit), legit.to_json()),
+                _keyed_reply(_mesh_key(mismatched), mismatched.to_json()),
+                _keyed_reply(f'mem/mesh/tomb/obs/cli/pc/sess/{marker.observation_id}', marker.to_json()),
+                _keyed_reply(private.key_expr, private.to_json()),
+            ],
+        ]
+    )
+    _install_fake_session(monkeypatch, fake)
+
+    ids = {o.observation_id for o in store.search_observations(project='tier-fallback')}
+
+    assert ids == {legit.observation_id, private.observation_id}
+
+
+@pytest.mark.parametrize('case', ['payload_tier', 'marker'])
+def test_find_by_id_via_zenoh_skips_entries_whose_key_tier_disagrees(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Fallback find returns nothing for an entry whose key tier/marker disagree with the payload."""
+    if case == 'payload_tier':
+        obs = _tier_obs('payload tier differs from key', visibility='user', scope_id='alice')
+        key = _mesh_key(obs)
+    else:
+        obs = _tier_obs('obs payload under tomb marker')
+        key = f'mem/mesh/tomb/obs/cli/pc/sess/{obs.observation_id}'
+    _install_fake_session(monkeypatch, _FakeSession([[_keyed_reply(key, obs.to_json())]]))
+
+    assert store.find_observation_by_id(obs.observation_id) is None
+
+
+def test_find_by_id_via_zenoh_returns_consistent_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    obs = _tier_obs('private', visibility='user', scope_id='alice')
+    _install_fake_session(monkeypatch, _FakeSession([[_keyed_reply(obs.key_expr, obs.to_json())]]))
+
+    hit = store.find_observation_by_id(obs.observation_id)
+
+    assert hit is not None and hit.content == 'private'

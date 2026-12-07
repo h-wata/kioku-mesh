@@ -36,6 +36,7 @@ from ..core.keyspace import find_by_id_selector
 from ..core.keyspace import is_legacy_key
 from ..core.keyspace import obs_id_from_key
 from ..core.keyspace import obs_selector
+from ..core.keyspace import select_consistent_entries
 from ..core.keyspace import tomb_selector
 from ..core.models import Observation
 from ..core.models import Tombstone
@@ -485,17 +486,17 @@ def _search_via_zenoh(  # noqa: C901, PLR0912
 
     session = get_session()
 
-    tombs: set[str] = set()
+    tomb_entries: list[tuple[str, Tombstone]] = []
     for ok in _iter_ok_replies(session, tomb_expr):
         # ADR-0029: legacy namespace is never read (v0.8.x read-fallback escape hatch removed in v1.0).
         if is_legacy_key(str(ok.key_expr)):
             continue
         # Canonical-key gate (Codex review on PR #177): the broadened
         # selector can match non-canonical keys; only a well-formed tomb
-        # key may hide an observation.
+        # key may hide an observation. The body is not needed, only the id.
         tomb_id = obs_id_from_key(str(ok.key_expr))
         if tomb_id is not None:
-            tombs.add(tomb_id)
+            tomb_entries.append((str(ok.key_expr), Tombstone(observation_id=tomb_id)))
 
     # Collect all base-filter-passing observations. Query filtering is applied
     # after the scan so and_or can classify each observation into AND / OR-only
@@ -503,7 +504,7 @@ def _search_via_zenoh(  # noqa: C901, PLR0912
     # Use a dict keyed by observation_id so multiple Zenoh storages replying
     # with the same observation (multi-router / replication overlap) do not
     # produce duplicates (#12). Last-writer-wins within a single GET scan.
-    candidates: dict[str, Observation] = {}
+    scanned: list[tuple[str, Observation]] = []
     for ok in _iter_ok_replies(session, key_expr):
         # ADR-0029: legacy namespace is never read (v0.8.x read-fallback escape hatch removed in v1.0).
         if is_legacy_key(str(ok.key_expr)):
@@ -520,6 +521,14 @@ def _search_via_zenoh(  # noqa: C901, PLR0912
         if obs.observation_id != key_id:
             log.debug('skip key/payload id mismatch in fallback scan: %s', ok.key_expr)
             continue
+        scanned.append((str(ok.key_expr), obs))
+
+    # Shared key tier / marker check (same as the replication subscriber).
+    # No index here, so only the scan itself can place an id in a tier.
+    consistent, tomb_hits = select_consistent_entries(scanned, tomb_entries, lambda _obs_id: None)
+    tombs = {tomb.observation_id for tomb in tomb_hits}
+    candidates: dict[str, Observation] = {}
+    for obs in consistent:
         if obs.observation_id in tombs:
             continue
         if project_values and obs.project not in project_values:
@@ -625,6 +634,7 @@ def _find_by_id_via_zenoh(observation_id: str) -> Observation | None:
     if not _is_valid_observation_id(observation_id):
         return None
     session = get_session()
+    scanned: list[tuple[str, Observation]] = []
     for ok in _iter_ok_replies(session, find_by_id_selector(observation_id)):
         # ADR-0029: legacy namespace is never read (v0.8.x read-fallback escape hatch removed in v1.0).
         if is_legacy_key(str(ok.key_expr)):
@@ -636,8 +646,10 @@ def _find_by_id_via_zenoh(observation_id: str) -> Observation | None:
         except Exception:  # noqa: BLE001
             continue
         if obs.observation_id == observation_id:
-            return obs
-    return None
+            scanned.append((str(ok.key_expr), obs))
+    # Shared key tier / marker check (same as the replication subscriber).
+    consistent, _ = select_consistent_entries(scanned, [], lambda _obs_id: None)
+    return consistent[0] if consistent else None
 
 
 # ADR-0023: register the session-change callback with core.transport so the
