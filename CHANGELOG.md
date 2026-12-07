@@ -32,6 +32,10 @@ ADR-0030.
   (A-B08, Refs #349)
 - `execute_bulk_purge` は obs の削除に失敗した match では対応する tomb を消さないようにした。従来は obs が残ったまま tomb だけ消え、論理削除済みの obs が復活しうる状態になっていた (#350 A-B20)
 - `MessageMemoryBridge.promote` が `save_observation` の保存失敗（文字列の戻り値）を成功扱いにして promoted 済みにしていたのを、`RuntimeError` を送出し再 promote 可能なままにするよう修正 (#355 B-B04)
+- pending queue が上限 1000 件を超えて最古の行を捨てるとき、捨てた件数と種類 (observation / tombstone) を WARNING に出すようにした。
+  削除が伝わらなくなる tombstone は observation より後に捨てる (A-B10, Refs #349)
+- state dir を 0700、pending_puts.db / local raw.db を 0600 にした。既存の緩い dir / DB は open 時に締める。
+  local index.db は別 PR の対象で未対応 (A-B11, Refs #349)
 
 ## [1.3.0] - 2026-12-07
 
