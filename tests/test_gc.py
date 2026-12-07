@@ -1030,3 +1030,45 @@ def test_gc_tombstone_still_purges_matching_tier_and_true_orphan(single_zenohd: 
     assert purged == 2
     wait_until(lambda: not storage_has(sess, matched.key_expr), 'matched obs to be purged')
     wait_until(lambda: not storage_has(sess, orphan.tombstone_key_expr()), 'orphan tomb to be purged')
+
+
+class _ObsDeleteFailsSession:
+    """Session fake whose ``delete`` raises only for obs keys (A-B20, #350)."""
+
+    def __init__(self) -> None:
+        self.delete_calls: list[str] = []
+
+    def delete(self, key_expr: Any, *args: Any, **kwargs: Any) -> None:  # noqa: ARG002
+        self.delete_calls.append(str(key_expr))
+        if '/obs/' in str(key_expr):
+            raise RuntimeError(f'obs delete refused: {key_expr}')
+
+
+class _DisabledIndex:
+    disabled = True
+
+
+class _FakeStoreModule:
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self._index = _DisabledIndex()
+
+    def get_session(self) -> Any:
+        return self._session
+
+    def get_index(self) -> Any:
+        return self._index
+
+
+def test_execute_bulk_purge_keeps_tomb_when_obs_delete_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed obs delete must not drop the tomb, or the logically deleted obs resurrects (#350 A-B20)."""
+    session = _ObsDeleteFailsSession()
+    monkeypatch.setattr(purge, '_store', lambda: _FakeStoreModule(session))
+    obs_key = 'mem/obs/proj/pc/sess/obsid1'
+    tomb_key = 'mem/tomb/proj/pc/sess/obsid1'
+
+    result = purge.execute_bulk_purge([(obs_key, 'obsid1', 'sess')])
+
+    assert result == (0, 0, 1)
+    assert obs_key in session.delete_calls
+    assert tomb_key not in session.delete_calls

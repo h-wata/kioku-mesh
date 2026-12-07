@@ -16,6 +16,18 @@ ADR-0030.
 
 ### Fixed
 
+- local index: `rebuild` / `repair` / `upsert` が、索引に書けない observation / tombstone (型不正、lone surrogate を含む文字列、範囲外の整数) を 1 件含むだけで全体失敗する問題を直し、その行だけ警告を出して飛ばすようにした (A-B06, #348)。
+- local index: `upsert` と `rebuild` / `repair` が sqlite 以外の例外 (`UnicodeEncodeError`、`KeyboardInterrupt` 等) で落ちたとき rollback せず、未コミット transaction が共有接続に残る問題を直した。`repair` で半端な適用が確定することもなくなった (A-B07, #348)。
+- pending queue の drain で、put が retryable 以外の例外を投げると、送れていない行を malformed と
+  みなして削除していた。deserialize できない行だけを削除し、put 側の例外では行を残して次回の drain で
+  再送する (A-B09, Refs #349)
+- pending queue の drain で、scope 不許可の行が古い順の先頭 10 件を占めると、後ろの正常な行が
+  永久に送られなかった。不許可の行は上限枠に数えず読み飛ばす。同じ drain の中では admin GET の
+  結果を使い回し、判定は行の key ごとに行う。WARNING は scope ごとに 1 回なので、admin GET と WARNING は
+  不許可行の件数に比例しない。key で決まる拒否 (一部だけに重なる storage) が同じ scope の許可行を巻き込むことはない。
+  put が失敗し続ける行は drain 後に末尾へ回し、put 成功後の index 反映の失敗では行を残さない
+  (A-B08, Refs #349)
+- `execute_bulk_purge` は obs の削除に失敗した match では対応する tomb を消さないようにした。従来は obs が残ったまま tomb だけ消え、論理削除済みの obs が復活しうる状態になっていた (#350 A-B20)
 - `MessageMemoryBridge.promote` が `save_observation` の保存失敗（文字列の戻り値）を成功扱いにして promoted 済みにしていたのを、`RuntimeError` を送出し再 promote 可能なままにするよう修正 (#355 B-B04)
 
 ## [1.3.0] - 2026-12-07

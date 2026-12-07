@@ -318,6 +318,7 @@ def execute_bulk_purge(
     failures = 0
     total = len(matches)
     for i, (obs_key, obs_id, _sid) in enumerate(matches, start=1):
+        obs_deleted = False
         try:
             session.delete(obs_key)
             # Shared key tier check: only drop the index row when it lives in
@@ -325,20 +326,24 @@ def execute_bulk_purge(
             if not idx.disabled and entry_matches_key(obs_key, OBS_MARKER, obs_id, idx.known_tier(obs_id)):
                 idx.physical_delete(obs_id)
             purged += 1
+            obs_deleted = True
         except Exception as e:  # noqa: BLE001 — one bad key must not abort the sweep
             failures += 1
             log.warning('bulk purge failed for %s: %s', obs_id, e)
-        # Mirror-delete the tomb slot. Lexical replace because keys share the
+        # Mirror-delete the tomb slot only when the obs delete succeeded: a
+        # surviving obs without its tomb would resurrect a logically deleted
+        # observation (#350 A-B20). Lexical replace because keys share the
         # ``mem/{obs|tomb}/{ident}/{obs_id}`` layout. Counted separately and
         # wrapped in its own try so an obs-side success is never invalidated
         # by a tomb-side transport hiccup. The Zenoh ``delete`` is a no-op
         # when the tomb slot is absent (bench-obs case), so always safe.
-        tomb_key = mirror_to_tomb_key(obs_key)
-        try:
-            session.delete(tomb_key)
-            tombs_purged += 1
-        except Exception as e:  # noqa: BLE001 — best-effort tomb cleanup
-            log.debug('bulk purge tomb delete failed for %s: %s', tomb_key, e)
+        if obs_deleted:
+            tomb_key = mirror_to_tomb_key(obs_key)
+            try:
+                session.delete(tomb_key)
+                tombs_purged += 1
+            except Exception as e:  # noqa: BLE001 — best-effort tomb cleanup
+                log.debug('bulk purge tomb delete failed for %s: %s', tomb_key, e)
         if on_progress is not None and i % progress_every == 0:
             on_progress(i, total, purged, failures)
     return (purged, tombs_purged, failures)

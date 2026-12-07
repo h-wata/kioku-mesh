@@ -20,6 +20,7 @@ import pytest
 
 from kioku_mesh.local_index import LocalIndex
 from kioku_mesh.local_index import RebuildStats
+from kioku_mesh.local_index import RepairStats
 from kioku_mesh.local_index import SCHEMA_VERSION
 from kioku_mesh.models import Observation
 from kioku_mesh.models import Tombstone
@@ -4165,5 +4166,454 @@ def test_r5_backfill_does_not_create_cycle(tmp_path: Path) -> None:
     try:
         links = [_superseded_by(idx, a.observation_id), _superseded_by(idx, b.observation_id)]
         assert links.count(None) >= 1
+    finally:
+        idx.close()
+
+
+def test_upsert_skips_type_invalid_obs_without_open_transaction(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A-B07: a malformed obs is skipped with a warning; no transaction is left open."""
+    idx = LocalIndex.connect(str(tmp_path / 'ab07.db'))
+    try:
+        bad = _mk_obs('torn')
+        bad.tags = 5  # type: ignore[assignment]  # peer payload with a malformed tags field
+        with caplog.at_level('WARNING', logger='kioku_mesh.memory.local_index'):
+            idx.upsert(bad)  # must not raise: upsert is best-effort
+        assert 'cannot store' in caplog.text
+        assert idx._conn is not None
+        assert not idx._conn.in_transaction
+        assert idx._conn.execute(
+            'SELECT COUNT(*) FROM obs_index WHERE observation_id = ?', (bad.observation_id,)
+        ).fetchone() == (0,)
+    finally:
+        idx.close()
+
+
+def test_rebuild_skips_type_invalid_obs_and_indexes_the_rest(tmp_path: Path) -> None:
+    """A-B06: one type-invalid obs must not fail the whole rebuild."""
+    idx = LocalIndex.connect(str(tmp_path / 'ab06.db'))
+    try:
+        good = _mk_obs('good one')
+        bad = _mk_obs('bad one')
+        bad.subject = ['a']  # type: ignore[assignment]
+        stats = idx.rebuild_from_raw_records(iter([good, bad]), iter([]))
+        assert stats.added == 1
+        assert idx._conn is not None
+        ids = {r[0] for r in idx._conn.execute('SELECT observation_id FROM obs_index').fetchall()}
+        assert ids == {good.observation_id}
+    finally:
+        idx.close()
+
+
+# ---------------------------------------------------------------------------
+# PR #368 review B1: bulk paths (rebuild / repair) must roll back on any
+# exception, and obs / tombstones that cannot be bound (lone surrogates,
+# out-of-range ints) are skipped instead of failing the whole apply.
+# ---------------------------------------------------------------------------
+
+_SURROGATE = '\ud800'
+
+
+def _surrogate_obs(field: str) -> Observation:
+    bad = _mk_obs(f'bad {field}')
+    if field == 'tags':
+        bad.tags = ['ok', _SURROGATE]
+    elif field == 'supersedes':
+        bad.supersedes = [_SURROGATE]
+    else:
+        setattr(bad, field, _SURROGATE)
+    return bad
+
+
+def _assert_consistent(idx: LocalIndex, live_ids: set[str]) -> None:
+    """No open transaction; the live rows and their FTS rows are exactly ``live_ids`` (seen from another conn)."""
+    assert idx._conn is not None
+    assert not idx._conn.in_transaction
+    other = sqlite3.connect(idx.db_path)
+    try:
+        live = {
+            r[0]
+            for r in other.execute(
+                'SELECT observation_id FROM obs_index WHERE deleted_at IS NULL AND shadowed_at IS NULL'
+            ).fetchall()
+        }
+        fts = {r[0] for r in other.execute('SELECT observation_id FROM obs_fts').fetchall()}
+    finally:
+        other.close()
+    assert live == live_ids
+    assert fts == live_ids
+
+
+class _Ok:
+    def __init__(self, key: str, payload: str) -> None:
+        self.key_expr = key
+        self.payload = self
+        self._text = payload
+
+    def to_string(self) -> str:
+        return self._text
+
+
+class _Reply:
+    def __init__(self, ok: _Ok) -> None:
+        self.ok = ok
+
+
+def _peer_payload_with_surrogate_content(obs: Observation) -> str:
+    """Return JSON text a peer can PUT whose content escape decodes to a lone surrogate."""
+    payload = obs.to_json().replace(f'"content": "{obs.content}"', '"content": "\\ud800"')
+    assert '\\ud800' in payload
+    return payload
+
+
+def _fake_zenoh(monkeypatch: pytest.MonkeyPatch, obs_entries: list[tuple[str, str]]) -> None:
+    from kioku_mesh.memory import local_index as li_mod
+
+    def oks(selectors: object) -> list[_Ok]:
+        if any('obs' in str(s) for s in selectors):  # type: ignore[attr-defined]
+            return [_Ok(k, p) for k, p in obs_entries]
+        return []
+
+    monkeypatch.setattr(li_mod, '_iter_replies_over', lambda session, sels, timeout: [_Reply(o) for o in oks(sels)])
+    monkeypatch.setattr(li_mod, 'collect_ok_replies_over', lambda session, sels, timeout, should_stop=None: oks(sels))
+
+
+@pytest.mark.parametrize('field', ['content', 'subject', 'summary', 'tags', 'project', 'supersedes'])
+def test_rebuild_skips_lone_surrogate_obs(tmp_path: Path, field: str) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'b1.db'))
+    try:
+        good = _mk_obs('good one')
+        stats = idx.rebuild_from_raw_records(iter([good, _surrogate_obs(field)]), iter([]))
+        assert stats.added == 1
+        _assert_consistent(idx, {good.observation_id})
+        # A second rebuild must not trip over a stranded transaction.
+        idx.rebuild_from_raw_records(iter([good]), iter([]))
+        _assert_consistent(idx, {good.observation_id})
+    finally:
+        idx.close()
+
+
+@pytest.mark.parametrize('deleted_at', [2**70, _SURROGATE, ['x']])
+def test_rebuild_skips_unbindable_tombstone(tmp_path: Path, deleted_at: object) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'b1_tomb.db'))
+    try:
+        good = _mk_obs('good one')
+        victim = _mk_obs('victim')
+        tomb = Tombstone(observation_id=victim.observation_id)
+        tomb.deleted_at = deleted_at  # type: ignore[assignment]
+        idx.rebuild_from_raw_records(iter([good, victim]), iter([tomb]))
+        _assert_consistent(idx, {good.observation_id, victim.observation_id})
+    finally:
+        idx.close()
+
+
+def test_rebuild_from_zenoh_skips_peer_lone_surrogate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    good = _mk_obs('good one')
+    bad = _mk_obs('bad one')
+    _fake_zenoh(
+        monkeypatch,
+        [(good.key_expr, good.to_json()), (bad.key_expr, _peer_payload_with_surrogate_content(bad))],
+    )
+    idx = LocalIndex.connect(str(tmp_path / 'b1_zenoh.db'))
+    try:
+        idx.rebuild_from_zenoh(object())
+        _assert_consistent(idx, {good.observation_id})
+    finally:
+        idx.close()
+
+
+def test_repair_from_zenoh_skips_peer_lone_surrogate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kioku_mesh.memory.local_index import REPAIR_MODE_FULL
+
+    good = _mk_obs('good one')
+    bad = _mk_obs('bad one')
+    _fake_zenoh(
+        monkeypatch,
+        [(good.key_expr, good.to_json()), (bad.key_expr, _peer_payload_with_surrogate_content(bad))],
+    )
+    idx = LocalIndex.connect(str(tmp_path / 'b1_repair.db'))
+    try:
+        stats = idx.repair_from_zenoh(object(), mode=REPAIR_MODE_FULL)
+        assert stats.added == 1
+        assert idx.alignment_state().last_full_repair_completed_at
+        _assert_consistent(idx, {good.observation_id})
+    finally:
+        idx.close()
+
+
+def test_repair_skips_type_invalid_obs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """N4: the repair path filters too (not only rebuild)."""
+    from kioku_mesh.memory.local_index import REPAIR_MODE_FULL
+
+    good = _mk_obs('good one')
+    bad = _mk_obs('bad one')
+    bad_payload = bad.to_json().replace('"subject": ""', '"subject": ["a"]')
+    assert '["a"]' in bad_payload
+    _fake_zenoh(monkeypatch, [(good.key_expr, good.to_json()), (bad.key_expr, bad_payload)])
+    idx = LocalIndex.connect(str(tmp_path / 'n4_repair.db'))
+    try:
+        with caplog.at_level('WARNING', logger='kioku_mesh.memory.local_index'):
+            idx.repair_from_zenoh(object(), mode=REPAIR_MODE_FULL)
+        assert 'repair' in caplog.text
+        assert bad.observation_id in caplog.text
+        _assert_consistent(idx, {good.observation_id})
+    finally:
+        idx.close()
+
+
+class _FtsInsertFailingConn:
+    """Proxy for the index connection whose FTS INSERT raises ``exc``."""
+
+    def __init__(self, real: sqlite3.Connection, exc: BaseException) -> None:
+        self._real = real
+        self._exc = exc
+
+    def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+        if sql.startswith('INSERT OR REPLACE INTO obs_fts'):
+            raise self._exc
+        return self._real.execute(sql, *args)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._real, name)
+
+
+@pytest.mark.parametrize(
+    'exc', [RuntimeError('boom'), UnicodeEncodeError('utf-8', '', 0, 1, 'x'), KeyboardInterrupt()]
+)
+def test_rebuild_rolls_back_on_non_sqlite_error(tmp_path: Path, exc: BaseException) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'b1_exc.db'))
+    real = idx._conn
+    assert real is not None
+    try:
+        idx._conn = _FtsInsertFailingConn(real, exc)  # type: ignore[assignment]
+        with pytest.raises(type(exc)):
+            idx.rebuild_from_raw_records(iter([_mk_obs('a'), _mk_obs('b')]), iter([]))
+        idx._conn = real
+        idx.upsert(_mk_obs('unrelated'))  # an unrelated commit must not flush a half-applied rebuild
+        other = sqlite3.connect(idx.db_path)
+        try:
+            assert other.execute('SELECT COUNT(*) FROM obs_index').fetchone() == (1,)
+        finally:
+            other.close()
+        assert not real.in_transaction
+    finally:
+        idx._conn = real
+        idx.close()
+
+
+@pytest.mark.parametrize('exc', [RuntimeError('boom'), KeyboardInterrupt()])
+def test_repair_rolls_back_on_non_sqlite_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: BaseException
+) -> None:
+    """ADR-0035: a failed apply commits nothing, even via the failure-record commit."""
+    from kioku_mesh.memory.local_index import REPAIR_MODE_FULL
+
+    good = _mk_obs('good one')
+    _fake_zenoh(monkeypatch, [(good.key_expr, good.to_json())])
+    idx = LocalIndex.connect(str(tmp_path / 'b1_repair_exc.db'))
+    real = idx._conn
+    assert real is not None
+    try:
+        idx._conn = _FtsInsertFailingConn(real, exc)  # type: ignore[assignment]
+        with pytest.raises(type(exc)):
+            idx.repair_from_zenoh(object(), mode=REPAIR_MODE_FULL)
+        idx._conn = real
+        assert not real.in_transaction
+        other = sqlite3.connect(idx.db_path)
+        try:
+            assert other.execute('SELECT COUNT(*) FROM obs_index').fetchone() == (0,)
+            assert other.execute('SELECT last_full_repair_completed_at FROM index_alignment_state').fetchone() == (
+                None,
+            )
+        finally:
+            other.close()
+    finally:
+        idx._conn = real
+        idx.close()
+
+
+def test_upsert_skips_lone_surrogate_and_rolls_back_on_interrupt(tmp_path: Path) -> None:
+    """N2 / N3: unbindable obs is skipped; KeyboardInterrupt mid-write still rolls back."""
+    idx = LocalIndex.connect(str(tmp_path / 'n2.db'))
+    real = idx._conn
+    assert real is not None
+    try:
+        idx.upsert(_surrogate_obs('content'))  # skipped, no raise
+        _assert_consistent(idx, set())
+        idx._conn = _FtsInsertFailingConn(real, KeyboardInterrupt())  # type: ignore[assignment]
+        with pytest.raises(KeyboardInterrupt):
+            idx.upsert(_mk_obs('interrupted'))
+        idx._conn = real
+        _assert_consistent(idx, set())
+    finally:
+        idx._conn = real
+        idx.close()
+
+
+def test_rebuild_keeps_bindable_but_unusual_types(tmp_path: Path) -> None:
+    """N1: values upsert accepts (float importance, str tags, int content) are not dropped by rebuild."""
+    idx = LocalIndex.connect(str(tmp_path / 'n1.db'))
+    try:
+        a = _mk_obs('float importance')
+        a.importance = 3.0  # type: ignore[assignment]
+        b = _mk_obs('str tags')
+        b.tags = 'abc'  # type: ignore[assignment]
+        c = _mk_obs('int content')
+        c.content = 123  # type: ignore[assignment]
+        for obs in (a, b, c):
+            idx.upsert(obs)
+        _assert_consistent(idx, {a.observation_id, b.observation_id, c.observation_id})
+        stats = idx.rebuild_from_raw_records(iter([a, b, c]), iter([]))
+        assert stats.shadowed == 0
+        _assert_consistent(idx, {a.observation_id, b.observation_id, c.observation_id})
+    finally:
+        idx.close()
+
+
+def test_rebuild_keeps_existing_row_when_new_version_is_skipped(tmp_path: Path) -> None:
+    """N1: a skipped obs is still present in the source, so its indexed row is not deleted."""
+    idx = LocalIndex.connect(str(tmp_path / 'n1_keep.db'))
+    try:
+        obs = _mk_obs('indexed earlier')
+        idx.upsert(obs)
+        obs.subject = ['a']  # type: ignore[assignment]
+        stats = idx.rebuild_from_raw_records(iter([obs]), iter([]))
+        assert stats.shadowed == 0
+        _assert_consistent(idx, {obs.observation_id})
+    finally:
+        idx.close()
+
+
+# ---------------------------------------------------------------------------
+# PR #368 re-review: NB1 (tombstone of a skipped obs), NB2 (guard coverage), NB3 (deep nesting)
+# ---------------------------------------------------------------------------
+
+
+def _deleted_at(idx: LocalIndex, obs_id: str) -> tuple[object, ...] | None:
+    assert idx._conn is not None
+    return idx._conn.execute('SELECT deleted_at FROM obs_index WHERE observation_id = ?', (obs_id,)).fetchone()
+
+
+def _repair(idx: LocalIndex, obs_list: list[Observation], tombs: dict[str, str]) -> RepairStats:
+    stats = RepairStats()  # mode defaults to full
+    idx._apply_repair(obs_list, tombs, stats, 0)
+    return stats
+
+
+def _valid_twin(bad: Observation) -> Observation:
+    good = _mk_obs('valid version')
+    good.observation_id = bad.observation_id
+    return good
+
+
+def test_rebuild_keeps_tombstone_of_skipped_unindexed_obs_as_orphan(tmp_path: Path) -> None:
+    """NB1: a skipped obs id is not 'seen' for tombstones, so the delete state survives as a placeholder."""
+    idx = LocalIndex.connect(str(tmp_path / 'nb1_rebuild.db'))
+    try:
+        bad = _mk_obs('bad')
+        bad.subject = ['x']  # type: ignore[assignment]
+        tomb = Tombstone(observation_id=bad.observation_id)
+        stats = idx.rebuild_from_raw_records(iter([bad]), iter([tomb]))
+        assert stats.orphaned == 1
+        idx.upsert(_valid_twin(bad))
+        assert _deleted_at(idx, bad.observation_id) != (None,)
+    finally:
+        idx.close()
+
+
+def test_repair_keeps_tombstone_of_skipped_unindexed_obs_as_orphan(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'nb1_repair.db'))
+    try:
+        bad = _mk_obs('bad')
+        bad.subject = ['x']  # type: ignore[assignment]
+        stats = _repair(idx, [bad], {bad.observation_id: '2026-01-01T00:00:00+00:00'})
+        assert stats.orphaned == 1
+        idx.upsert(_valid_twin(bad))
+        assert _deleted_at(idx, bad.observation_id) != (None,)
+    finally:
+        idx.close()
+
+
+def test_repair_marks_indexed_row_deleted_when_new_version_is_skipped(tmp_path: Path) -> None:
+    idx = LocalIndex.connect(str(tmp_path / 'nb1_repair_idx.db'))
+    try:
+        obs = _mk_obs('indexed earlier')
+        idx.upsert(obs)
+        obs.subject = ['x']  # type: ignore[assignment]
+        stats = _repair(idx, [obs], {obs.observation_id: '2026-01-01T00:00:00+00:00'})
+        assert (stats.marked_deleted, stats.orphaned) == (1, 0)
+        assert _deleted_at(idx, obs.observation_id) != (None,)
+    finally:
+        idx.close()
+
+
+def test_rebuild_skips_out_of_range_int_obs(tmp_path: Path) -> None:
+    """NB2 (a): _bindable range check on the obs side."""
+    idx = LocalIndex.connect(str(tmp_path / 'nb2a.db'))
+    try:
+        good = _mk_obs('good one')
+        bad = _mk_obs('bad one')
+        bad.importance = 2**63
+        stats = idx.rebuild_from_raw_records(iter([good, bad]), iter([]))
+        assert stats.added == 1
+        _assert_consistent(idx, {good.observation_id})
+    finally:
+        idx.close()
+
+
+@pytest.mark.parametrize('field', ['agent_family', 'scope_id'])
+def test_rebuild_skips_surrogate_only_in_payload_json(tmp_path: Path, field: str) -> None:
+    """NB2 (b): fields bound only via payload_json are still checked."""
+    idx = LocalIndex.connect(str(tmp_path / 'nb2b.db'))
+    try:
+        good = _mk_obs('good one')
+        bad = _mk_obs('bad one')
+        setattr(bad, field, _SURROGATE)
+        stats = idx.rebuild_from_raw_records(iter([good, bad]), iter([]))
+        assert stats.added == 1
+        _assert_consistent(idx, {good.observation_id})
+    finally:
+        idx.close()
+
+
+@pytest.mark.parametrize('deleted_at', [2**70, _SURROGATE, ['x']])
+def test_repair_skips_unbindable_tombstone(tmp_path: Path, deleted_at: object) -> None:
+    """NB2 (c): repair filters tombstones too."""
+    idx = LocalIndex.connect(str(tmp_path / 'nb2c.db'))
+    try:
+        victim = _mk_obs('victim')
+        idx.upsert(victim)
+        _repair(idx, [], {victim.observation_id: deleted_at})  # type: ignore[dict-item]
+        assert _deleted_at(idx, victim.observation_id) == (None,)
+        _assert_consistent(idx, {victim.observation_id})
+    finally:
+        idx.close()
+
+
+def _deep_obs() -> Observation:
+    bad = _mk_obs('deep')
+    nested: list[object] = []
+    for _ in range(1500):
+        nested = [nested]
+    bad.references = nested  # type: ignore[assignment]
+    return bad
+
+
+def test_deeply_nested_obs_is_skipped_not_fatal(tmp_path: Path) -> None:
+    """NB3: RecursionError from to_json skips that obs in rebuild / repair / upsert."""
+    idx = LocalIndex.connect(str(tmp_path / 'nb3.db'))
+    try:
+        good = _mk_obs('good one')
+        bad = _deep_obs()
+        assert idx.rebuild_from_raw_records(iter([good, bad]), iter([])).added == 1
+        _assert_consistent(idx, {good.observation_id})
+        good2 = _mk_obs('good two')
+        _repair(idx, [good2, _deep_obs()], {})
+        _assert_consistent(idx, {good.observation_id, good2.observation_id})
+        idx.upsert(_deep_obs())  # must not raise
+        _assert_consistent(idx, {good.observation_id, good2.observation_id})
     finally:
         idx.close()
