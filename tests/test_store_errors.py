@@ -394,6 +394,45 @@ def test_malformed_pending_row_is_dropped_before_publish(monkeypatch: pytest.Mon
     assert store.get_transport_status().pending_puts == 0
 
 
+def test_pending_drain_keeps_row_on_non_retryable_put_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A put-side exception is not a malformed row: keep it and retry on the next drain (A-B09)."""
+
+    class _BrokenThenWorkingSession:
+        def __init__(self) -> None:
+            self.broken = False
+            self.put_calls: list[str] = []
+
+        def put(self, key_expr: str, payload: str) -> None:  # noqa: ARG002
+            self.put_calls.append(key_expr)
+            if self.broken:
+                raise AttributeError('boom')
+
+        def close(self) -> None:
+            pass
+
+    dummy_index = SimpleNamespace(
+        upsert=lambda obs: None,
+        mark_deleted=lambda observation_id, deleted_at: None,
+    )
+    monkeypatch.setattr(store, 'get_index', lambda: dummy_index)
+    queued = Observation(content='queued-transient')
+    store._enqueue_pending_put('observation', queued.key_expr, queued.observation_id, queued.to_json())
+
+    session = _BrokenThenWorkingSession()
+    monkeypatch.setattr(transport, '_open_session', lambda: session)
+    store._reset_session()
+    store._reset_index()
+
+    session.broken = True
+    assert store.drain_pending_puts() == 0
+    assert pending_queue._count_pending_puts() == 1  # the only record must survive
+
+    session.broken = False
+    assert store.drain_pending_puts() == 1
+    assert session.put_calls == [queued.key_expr, queued.key_expr]
+    assert pending_queue._count_pending_puts() == 0
+
+
 def test_pending_puts_limit_trims_oldest(monkeypatch: pytest.MonkeyPatch) -> None:
     """Queue size is capped by dropping the oldest queued rows."""
     ticks = {'n': 0}

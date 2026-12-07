@@ -14,6 +14,15 @@ ADR-0030.
 
 ## [Unreleased]
 
+### Fixed
+
+- pending queue の drain で、put が retryable 以外の例外を投げると、送れていない行を malformed と
+  みなして削除していた。deserialize できない行だけを削除し、put 側の例外では行を残して次回の drain で
+  再送する (A-B09, Refs #349)
+- pending queue の drain で、scope 不許可の行が古い順の先頭 10 件を占めると、後ろの正常な行が
+  永久に送られなかった。不許可の行を除いて次のバッチを読み、1 回の drain の上限枠を占有させない
+  (A-B08, Refs #349)
+
 ## [1.3.0] - 2026-12-07
 
 > **このリリースは後方非互換の変更を含む (minor bump だが安全な更新ではない)。**

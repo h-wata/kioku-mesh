@@ -22,6 +22,7 @@ import logging
 import sqlite3
 import threading
 from types import ModuleType
+from typing import Any
 
 from ..core.identity import state_dir
 from ..core.models import Observation
@@ -219,6 +220,75 @@ def _apply_replayed_put_to_index(replayed: Observation | Tombstone) -> None:
     _store().get_index().mark_deleted(replayed.observation_id, replayed.deleted_at)
 
 
+def _load_pending_batch(
+    conn: sqlite3.Connection, limit: int, exclude_keys: tuple[str, ...]
+) -> list[tuple[str, str, str, str]]:
+    """Load up to ``limit`` oldest queued rows, leaving out ``exclude_keys``."""
+    placeholders = ','.join('?' * len(exclude_keys))
+    where = f'WHERE key_expr NOT IN ({placeholders})' if exclude_keys else ''
+    return conn.execute(
+        f"""
+        SELECT key_expr, kind, observation_id, payload_json
+        FROM pending_puts
+        {where}
+        ORDER BY queued_at ASC, key_expr ASC
+        LIMIT ?
+        """,  # noqa: S608 — placeholders only, no user data interpolated
+        (*exclude_keys, limit),
+    ).fetchall()
+
+
+def _reload_pending_batch(limit: int, exclude_keys: tuple[str, ...]) -> list[tuple[str, str, str, str]]:
+    """Reopen the queue and load the next batch; an unreadable DB ends the drain (empty list)."""
+    try:
+        conn = _open_pending_puts_db()
+        try:
+            return _load_pending_batch(conn, limit, exclude_keys)
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error) as e:
+        log.warning('pending_puts load failed during drain: %s', e)
+        return []
+
+
+def _replay_pending_row(
+    store: ModuleType, session: Any, key_expr: str, kind: str, observation_id: str, payload_json: str
+) -> str:
+    """Replay one queued row; return ``drained`` / ``malformed`` / ``blocked`` / ``put_failed`` / ``stop``."""
+    try:
+        replayed = _deserialize_pending_put(kind, observation_id, payload_json)
+    except Exception as e:  # noqa: BLE001
+        # Only a row that cannot be deserialized is truly malformed.
+        log.warning('pending_puts drop malformed row for %s: %s', key_expr, e)
+        _delete_pending_put(key_expr)
+        return 'malformed'
+    try:
+        preflight_write_key(key_expr, session)
+        session.put(key_expr, payload_json)
+        store._record_put_result('ok')  # noqa: SLF001 — store collaborator, see _store()
+        _apply_replayed_put_to_index(replayed)
+        _delete_pending_put(key_expr)
+        return 'drained'
+    except ScopePreflightError as e:
+        # N4: the queue is the fourth write sink. A row whose scope left
+        # storage_scopes (or whose storage was never rendered) must stay
+        # queued — replaying it would publish into a mesh with no storage
+        # to hold it and then drop the only record that it is pending.
+        log.warning('pending_puts entry %s blocked by scope preflight, keeping it queued: %s', key_expr, e)
+        return 'blocked'
+    except store._RETRYABLE_EXC as e:  # noqa: SLF001 — store collaborator, see _store()
+        store._record_put_result(f'error: {type(e).__name__}')  # noqa: SLF001 — store collaborator, see _store()
+        log.warning('pending_puts drain stopped at %s: %s', key_expr, e)
+        store._set_zenoh_session_state('disconnected')  # noqa: SLF001 — store collaborator, see _store()
+        store._reset_session()  # noqa: SLF001 — store collaborator, see _store()
+        return 'stop'
+    except Exception as e:  # noqa: BLE001
+        # The row deserialized fine, so this is a put-side failure: the queue
+        # row is the only record, keep it for the next drain (A-B09).
+        log.warning('pending_puts put failed for %s, keeping it queued: %s', key_expr, e)
+        return 'put_failed'
+
+
 def _drain_pending_puts_once_locked(limit: int | None = None) -> int:
     """Replay locally queued puts after a successful live write.
 
@@ -231,63 +301,35 @@ def _drain_pending_puts_once_locked(limit: int | None = None) -> int:
     if limit < 1:
         raise ValueError('limit must be >= 1')
 
-    try:
-        conn = _open_pending_puts_db()
-    except (OSError, sqlite3.Error) as e:
-        log.warning('pending_puts open failed during drain: %s', e)
-        return 0
-    try:
-        total_rows = int(conn.execute('SELECT COUNT(*) FROM pending_puts').fetchone()[0])
-        rows = conn.execute(
-            """
-            SELECT key_expr, kind, observation_id, payload_json
-            FROM pending_puts
-            ORDER BY queued_at ASC, key_expr ASC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-    except sqlite3.Error as e:
-        conn.close()
-        log.warning('pending_puts load failed during drain: %s', e)
-        return 0
-    finally:
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
-
+    rows = _reload_pending_batch(limit, ())
     if not rows:
         return 0
 
     store = _store()
     drained = 0
+    attempted = 0
+    # Rows left queued on purpose this drain (scope-blocked, or a put-side
+    # error). They must not hold a batch slot while later rows wait (A-B08).
+    skipped: list[str] = []
+    stopped = False
     session = store.get_session()
-    for key_expr, kind, observation_id, payload_json in rows:
-        try:
-            replayed = _deserialize_pending_put(kind, observation_id, payload_json)
-            preflight_write_key(key_expr, session)
-            session.put(key_expr, payload_json)
-            store._record_put_result('ok')  # noqa: SLF001 — store collaborator, see _store()
-            _apply_replayed_put_to_index(replayed)
-            _delete_pending_put(key_expr)
-            drained += 1
-        except ScopePreflightError as e:
-            # N4: the queue is the fourth write sink. A row whose scope left
-            # storage_scopes (or whose storage was never rendered) must stay
-            # queued — replaying it would publish into a mesh with no storage
-            # to hold it and then drop the only record that it is pending.
-            log.warning('pending_puts entry %s blocked by scope preflight, keeping it queued: %s', key_expr, e)
-            continue
-        except store._RETRYABLE_EXC as e:  # noqa: SLF001 — store collaborator, see _store()
-            store._record_put_result(f'error: {type(e).__name__}')  # noqa: SLF001 — store collaborator, see _store()
-            log.warning('pending_puts drain stopped at %s: %s', key_expr, e)
-            store._set_zenoh_session_state('disconnected')  # noqa: SLF001 — store collaborator, see _store()
-            store._reset_session()  # noqa: SLF001 — store collaborator, see _store()
+    while rows and not stopped:
+        for row in rows:
+            outcome = _replay_pending_row(store, session, *row)
+            if outcome == 'stop':
+                stopped = True
+                break
+            if outcome == 'drained':
+                drained += 1
+            if outcome == 'blocked':
+                skipped.append(row[0])
+                continue
+            attempted += 1
+            if outcome == 'put_failed':
+                skipped.append(row[0])
+        if stopped or attempted >= limit:
             break
-        except Exception as e:  # noqa: BLE001
-            log.warning('pending_puts drop malformed row for %s: %s', key_expr, e)
-            _delete_pending_put(key_expr)
+        rows = _reload_pending_batch(limit - attempted, tuple(skipped))
     remaining = _count_pending_puts()
     store._record_pending_drain_success(drained)  # noqa: SLF001 — store collaborator, see _store()
     if drained:
@@ -297,8 +339,8 @@ def _drain_pending_puts_once_locked(limit: int | None = None) -> int:
             remaining,
             store.get_transport_status().drain_total_succeeded,
         )
-    if total_rows > len(rows):
-        log.info('pending_puts drain capped at %d rows this call (%d still queued)', len(rows), remaining)
+    if attempted >= limit and remaining > len(skipped):
+        log.info('pending_puts drain capped at %d rows this call (%d still queued)', attempted, remaining)
     return drained
 
 

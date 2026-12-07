@@ -404,6 +404,32 @@ def test_drain_keeps_entries_that_fail_preflight(monkeypatch: pytest.MonkeyPatch
     assert [k for k, _ in blocked] == [obs.key_expr]
 
 
+def test_drain_not_blocked_by_scope_refused_rows_at_head_of_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A-B08: refused rows older than the batch size must not starve later rows."""
+    declare(monkeypatch, ['mesh'])
+    ticks = {'n': 0}
+
+    def _fake_now() -> str:
+        ticks['n'] += 1
+        return f'2026-05-17T00:00:{ticks["n"]:02d}.000000Z'
+
+    monkeypatch.setattr(store, '_now_iso_utc', _fake_now)
+    refused = [_observation() for _ in range(pending_queue._PENDING_DRAIN_BATCH + 2)]  # team/other: not declared
+    for obs in refused:
+        pending_queue._enqueue_pending_put('observation', obs.key_expr, obs.observation_id, obs.to_json())
+    allowed = _observation('mesh', '')
+    pending_queue._enqueue_pending_put('observation', allowed.key_expr, allowed.observation_id, allowed.to_json())
+
+    session = FakeSession(rendered_storages(scope.resolve_storage_scopes()))
+    monkeypatch.setattr(store, 'get_session', lambda: session)
+    monkeypatch.setattr(store, 'get_index', lambda: type('I', (), {'upsert': lambda _s, _o: None})())
+
+    assert pending_queue.drain_pending_puts() == 1
+    assert [k for k, _ in session.puts] == [allowed.key_expr]
+    # refused rows are still queued, exactly as before
+    assert pending_queue._count_pending_puts() == len(refused)
+
+
 def test_drain_replays_entries_that_pass_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     declare(monkeypatch, ['mesh', 'team/other'])
     obs = _observation()
