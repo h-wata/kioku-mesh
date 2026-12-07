@@ -35,6 +35,7 @@ from collections import Counter
 from pathlib import Path
 import re
 import sqlite3
+from urllib.parse import quote
 
 from .scope import ScopeSpec
 
@@ -154,7 +155,8 @@ def payload_scope_counts(db_path: str | Path) -> Counter[str]:
     """Count observations per scope label in an existing SQLite index.
 
     Read-only (``mode=ro``) and best-effort: a missing or unreadable database
-    returns an empty counter rather than blocking a render. Counts every row —
+    returns an empty counter rather than blocking a render. Rows whose
+    ``payload_json`` is not valid JSON are skipped, the rest still count. Counts every row —
     live, deleted and shadowed alike — because a scope with only deleted rows
     still has keys in the mesh that need a storage to land in. Legacy
     (pre-visibility) rows are reported under ``legacy``.
@@ -163,14 +165,14 @@ def payload_scope_counts(db_path: str | Path) -> Counter[str]:
     if not path.exists():
         return Counter()
     try:
-        con = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+        con = sqlite3.connect(f'file:{quote(str(path), safe="/")}?mode=ro', uri=True)
     except sqlite3.Error:
         return Counter()
     try:
         rows = con.execute(
             "SELECT COALESCE(json_extract(payload_json, '$.visibility'), ''), "
             "COALESCE(json_extract(payload_json, '$.scope_id'), ''), COUNT(*) "
-            'FROM obs_index GROUP BY 1, 2'
+            'FROM obs_index WHERE json_valid(payload_json) GROUP BY 1, 2'
         ).fetchall()
     except sqlite3.Error:
         return Counter()

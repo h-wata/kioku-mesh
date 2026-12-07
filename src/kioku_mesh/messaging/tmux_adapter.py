@@ -57,6 +57,25 @@ def _inject_to_pane(pane_id: str, body: str) -> bool:
         return False
 
 
+def _scope_allowed(scope: str, allowlist: list[str]) -> bool:
+    """Return True if ``scope`` matches an allowlist entry.
+
+    An entry containing ``/`` (``team/x``) or equal to ``mesh`` must match the
+    scope exactly. A bare kind entry (``user``, ``team``) also matches every
+    ``<kind>/<id>`` scope whose id is a single non-empty segment (no ``/``,
+    not ``.`` / ``..``), because real scopes are written ``user/<id>`` /
+    ``team/<id>`` and would otherwise never match.
+    """
+    for entry in allowlist:
+        if scope == entry:
+            return True
+        if '/' not in entry and scope.startswith(entry + '/'):
+            ident = scope[len(entry) + 1 :]
+            if ident and '/' not in ident and ident not in ('.', '..'):
+                return True
+    return False
+
+
 def try_inject(message: Message, pane_id: str, config: MessagingTmuxAdapterConfig) -> bool:
     """Try to inject a message body into a tmux pane after guard checks.
 
@@ -64,7 +83,8 @@ def try_inject(message: Message, pane_id: str, config: MessagingTmuxAdapterConfi
       1. ``config.enabled`` is ``True``
       2. ``pane_id`` is in ``config.pane_allowlist``
       3. ``message.sender_id`` is in ``config.sender_allowlist``
-      4. ``message.scope`` is in ``config.scope_allowlist``
+      4. ``message.scope`` matches ``config.scope_allowlist`` (exact, or a bare
+         kind such as ``user`` matching ``user/<id>``)
       5. body UTF-8 byte length <= ``config.max_body_bytes`` (default 8 KiB —
          see :mod:`kioku_mesh.messaging.limits`); over-limit bodies are dropped,
          never truncated
@@ -91,7 +111,7 @@ def try_inject(message: Message, pane_id: str, config: MessagingTmuxAdapterConfi
         )
         return False
 
-    if message.scope not in config.scope_allowlist:
+    if not _scope_allowed(message.scope, config.scope_allowlist):
         _LOG.debug(
             'tmux_adapter: scope %r not in allowlist, drop mid=%s',
             message.scope,

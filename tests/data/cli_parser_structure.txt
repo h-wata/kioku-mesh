@@ -186,7 +186,7 @@ func=_cmd_tls_init_ca
 description=None
   action=_HelpAction opts=['-h', '--help'] dest=help nargs=0 const=None default='==SUPPRESS==' choices=None required=False metavar=None type=None help='show this help message and exit'
   action=_StoreAction opts=['--name'] dest=name nargs=None const=None default='kioku-mesh-ca' choices=None required=False metavar=None type=None help='CA common name (default: kioku-mesh-ca)'
-  action=_StoreAction opts=['--days'] dest=days nargs=None const=None default=3650 choices=None required=False metavar=None type=int help='CA validity in days (default: 3650)'
+  action=_StoreAction opts=['--days'] dest=days nargs=None const=None default=3650 choices=None required=False metavar=None type=_tls_days help='CA validity in days (default: 3650)'
   action=_StoreTrueAction opts=['--force'] dest=force nargs=0 const=True default=False choices=None required=False metavar=None type=None help='replace an existing CA (invalidates signed peer certs)'
 ### kioku-mesh tls request
 func=_cmd_tls_request
@@ -201,7 +201,7 @@ description=None
   action=_HelpAction opts=['-h', '--help'] dest=help nargs=0 const=None default='==SUPPRESS==' choices=None required=False metavar=None type=None help='show this help message and exit'
   action=_StoreAction opts=[] dest=csr nargs='?' const=None default=None choices=None required=False metavar=None type=None help='path to a .csr file or saved CSR blob; omit to paste/pipe one on stdin'
   action=_StoreAction opts=['-o', '--out'] dest=out nargs=None const=None default='' choices=None required=False metavar=None type=None help='write the signed cert bundle to a file instead of stdout'
-  action=_StoreAction opts=['--days'] dest=days nargs=None const=None default=825 choices=None required=False metavar=None type=int help='certificate validity in days (default: 825)'
+  action=_StoreAction opts=['--days'] dest=days nargs=None const=None default=825 choices=None required=False metavar=None type=_tls_days help='certificate validity in days (default: 825)'
   action=_AppendAction opts=['--allow-san'] dest=allow_san nargs=None const=None default=[] choices=None required=False metavar='PATTERN' type=None help='only sign if every SAN matches one of these (fnmatch pattern, repeatable)'
   action=_StoreTrueAction opts=['--allow-wildcard'] dest=allow_wildcard nargs=0 const=True default=False choices=None required=False metavar=None type=None help='permit wildcard SANs (refused by default)'
 ### kioku-mesh tls install
@@ -219,7 +219,7 @@ description=None
   action=_StoreAction opts=[] dest=ca_host nargs=None const=None default=None choices=None required=True metavar='CA-HOST' type=None help='SSH destination of the CA host (e.g. user@hub)'
   action=_AppendAction opts=['--san'] dest=san nargs=None const=None default=[] choices=None required=True metavar='ADDR' type=None help='address peers dial this host on (IP or hostname). Repeatable.'
   action=_StoreAction opts=['--cn'] dest=cn nargs=None const=None default='' choices=None required=False metavar=None type=None help='certificate common name (default: first --san)'
-  action=_StoreAction opts=['--days'] dest=days nargs=None const=None default=825 choices=None required=False metavar=None type=int help='certificate validity in days (default: 825)'
+  action=_StoreAction opts=['--days'] dest=days nargs=None const=None default=825 choices=None required=False metavar=None type=_tls_days help='certificate validity in days (default: 825)'
   action=_StoreAction opts=['--remote-mesh'] dest=remote_mesh nargs=None const=None default='kioku-mesh' choices=None required=False metavar=None type=None help='kioku-mesh command name on the CA host (default: kioku-mesh)'
   action=_StoreAction opts=['--ssh-port'] dest=ssh_port nargs=None const=None default=0 choices=None required=False metavar=None type=int help='SSH port for the CA host (default: ssh default)'
   action=_AppendAction opts=['--ssh-opt'] dest=ssh_opt nargs=None const=None default=[] choices=None required=False metavar='OPT' type=None help="pass an -o option to ssh (repeatable), e.g. --ssh-opt 'StrictHostKeyChecking=accept-new'"

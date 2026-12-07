@@ -12,14 +12,11 @@ import logging
 import os
 from pathlib import Path
 
+import yaml
+
 from .paths import resolve_app_dir
 
 _log = logging.getLogger(__name__)
-
-try:
-    import yaml
-except ImportError:
-    yaml = None  # type: ignore[assignment]
 
 
 def _config_dir() -> Path:
@@ -60,20 +57,6 @@ def _read_project_config() -> dict:
 
 
 def _read_yaml(path: Path) -> dict:
-    if yaml is None:
-        # Fallback: simple key: value line parser for the single-field case.
-        out: dict = {}
-        try:
-            for line in path.read_text(encoding='utf-8').splitlines():
-                line = line.strip()
-                if not line or line.startswith('#'):
-                    continue
-                if ':' in line:
-                    k, _, v = line.partition(':')
-                    out[k.strip()] = v.strip()
-        except OSError:
-            pass
-        return out
     try:
         data = yaml.safe_load(path.read_text(encoding='utf-8'))
     except (OSError, yaml.YAMLError):

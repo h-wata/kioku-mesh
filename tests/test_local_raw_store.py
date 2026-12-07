@@ -327,3 +327,35 @@ def test_migration_nonexistent_index_is_noop(tmp_path: Path) -> None:
     store.migrate_from_index(tmp_path / 'nonexistent.db')
     assert list(store.scan_obs()) == []
     store.close()
+
+
+def _stored_version(path: Path) -> list[int]:
+    conn = sqlite3.connect(str(path))
+    try:
+        return [r[0] for r in conn.execute('SELECT version FROM raw_schema_version')]
+    finally:
+        conn.close()
+
+
+def test_raw_schema_version_written_when_absent(tmp_path: Path) -> None:
+    from kioku_mesh.memory.local_raw_store import RAW_SCHEMA_VERSION
+
+    path = tmp_path / 'raw.db'
+    LocalRawStore(path)
+    assert _stored_version(path) == [RAW_SCHEMA_VERSION]
+
+
+def test_raw_schema_version_newer_is_not_overwritten(tmp_path: Path) -> None:
+    import pytest
+
+    from kioku_mesh.memory.local_raw_store import RawSchemaTooNewError
+
+    path = tmp_path / 'raw.db'
+    LocalRawStore(path)
+    conn = sqlite3.connect(str(path))
+    conn.execute('UPDATE raw_schema_version SET version = 99')
+    conn.commit()
+    conn.close()
+    with pytest.raises(RawSchemaTooNewError):
+        LocalRawStore(path)
+    assert _stored_version(path) == [99]

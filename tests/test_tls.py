@@ -10,6 +10,10 @@ wrong TLS key name fails the suite rather than only at zenohd startup.
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Iterator
+from datetime import datetime
+from datetime import timezone
+import os
 from pathlib import Path
 import stat
 
@@ -835,3 +839,219 @@ def test_cli_sign_allow_san_rejects_other_names(xdg: Path, tmp_path: Path, capsy
         cli_main(['tls', 'sign', str(csr), '-o', str(out), '--allow-san', '10.0.0.1', '--allow-san', 'hub.corp']) == 0
     )
     assert out.exists()
+
+
+# -- B-B12: leaf validity is capped by the CA / expired certs are refused -------
+
+
+def test_sign_caps_leaf_not_after_at_ca_not_after(xdg: Path) -> None:
+    tls.create_ca(days=30)
+    _key, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    cert = x509.load_pem_x509_certificate(tls.sign_csr(csr_pem, days=825))
+    ca = x509.load_pem_x509_certificate(tls.ca_cert_path().read_bytes())
+    assert tls._cert_not_after_utc(cert) <= tls._cert_not_after_utc(ca)
+
+
+def test_sign_refuses_when_ca_is_expired(xdg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tls.create_ca(days=30)
+    _key, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    real_now = tls._utcnow()
+    monkeypatch.setattr(tls, '_utcnow', lambda: real_now + tls.timedelta(days=60))
+    with pytest.raises(ValueError, match='expired'):
+        tls.sign_csr(csr_pem)
+
+
+def test_install_rejects_expired_cert(xdg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tls.create_ca()
+    _key, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    real_now = tls._utcnow()
+    monkeypatch.setattr(tls, '_utcnow', lambda: real_now - tls.timedelta(days=100))
+    cert_pem = tls.sign_csr(csr_pem, days=1)
+    monkeypatch.setattr(tls, '_utcnow', lambda: real_now)
+    with pytest.raises(ValueError, match='expired'):
+        tls.install(cert_pem, tls.ca_cert_path().read_bytes(), force=True)
+    assert not tls.peer_cert_path().exists()
+
+
+# -- B-B20: --days range is validated at the CLI --------------------------------
+
+
+@pytest.mark.parametrize('sub', [['init-ca'], ['sign'], ['enroll', 'user@hub', '--san', '10.0.0.5']])
+@pytest.mark.parametrize('days', ['10000000', '-5', '0', 'abc'])
+def test_cli_days_out_of_range_is_a_one_line_error(
+    xdg: Path, capsys: pytest.CaptureFixture[str], sub: list[str], days: str
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli_main(['tls', *sub, '--days', days])
+    assert exc.value.code != 0
+    err = capsys.readouterr().err
+    assert 'Traceback' not in err
+    assert '--days' in err
+
+
+# -- N-4: refuse to write through symlinks ---------------------------------------
+
+
+@pytest.mark.parametrize('name', ['peer.key', 'peer.csr'])
+def test_write_peer_material_refuses_symlink_target(xdg: Path, tmp_path: Path, name: str) -> None:
+    xdg.mkdir(parents=True)
+    victim = tmp_path / 'victim.txt'
+    victim.write_text('precious')
+    (xdg / name).symlink_to(victim)
+    with pytest.raises(ValueError, match='symlink'):
+        tls.write_peer_material(b'KEY', b'CSR')
+    assert victim.read_text() == 'precious'
+
+
+def test_install_refuses_symlinked_cert_destination(xdg: Path, tmp_path: Path) -> None:
+    tls.create_ca()
+    _key, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    cert_pem = tls.sign_csr(csr_pem)
+    victim = tmp_path / 'victim.txt'
+    victim.write_text('precious')
+    tls.peer_cert_path().symlink_to(victim)
+    with pytest.raises(ValueError, match='symlink'):
+        tls.install(cert_pem, tls.ca_cert_path().read_bytes())
+    assert victim.read_text() == 'precious'
+
+
+def test_regular_file_overwrite_keeps_0600_and_leaves_no_tmp(xdg: Path) -> None:
+    tls.generate_key_and_csr(['10.0.0.5'])
+    tls.peer_key_path().chmod(0o644)  # pre-existing loose perms get tightened
+    tls.generate_key_and_csr(['10.0.0.6'])
+    assert _mode(tls.peer_key_path()) == 0o600
+    assert _mode(tls.peer_csr_path()) == 0o644
+    assert sorted(p.name for p in xdg.iterdir()) == ['peer.csr', 'peer.key']
+
+
+# -- B1: notAfter helper works on cryptography < 42 (no not_valid_after_utc) -----
+
+
+class _LegacyCert:
+    """Mimics cryptography 41: only the naive ``not_valid_after`` exists."""
+
+    not_valid_after = datetime(2030, 1, 2, 3, 4, 5)
+
+
+class _ModernCert:
+    not_valid_after_utc = datetime(2031, 6, 7, 8, 9, 10, tzinfo=timezone.utc)
+    not_valid_after = datetime(1999, 1, 1)  # must be ignored when the _utc attribute exists
+
+
+def test_cert_not_after_utc_falls_back_to_naive_attribute() -> None:
+    got = tls._cert_not_after_utc(_LegacyCert())  # type: ignore[arg-type]
+    assert got == datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    assert got.tzinfo is not None
+
+
+def test_cert_not_after_utc_prefers_utc_attribute() -> None:
+    got = tls._cert_not_after_utc(_ModernCert())  # type: ignore[arg-type]
+    assert got == datetime(2031, 6, 7, 8, 9, 10, tzinfo=timezone.utc)
+
+
+# -- NB1: _atomic_write safety, on a real filesystem ------------------------------
+
+
+@pytest.fixture
+def restore_umask() -> Iterator[None]:
+    old = os.umask(0o022)
+    yield
+    os.umask(old)
+
+
+@pytest.mark.parametrize('umask', [0o022, 0o000])
+def test_atomic_write_creates_tmp_as_0600_from_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_umask: None, umask: int
+) -> None:
+    os.umask(umask)
+    monkeypatch.setattr(os, 'fchmod', lambda *a, **k: None)  # only the create-time mode may count
+    target = tmp_path / 'secret.key'
+    tls._write_secret(target, b'KEY')
+    assert _mode(target) == 0o600
+
+
+def test_atomic_write_does_not_clobber_hardlinked_file(tmp_path: Path) -> None:
+    target = tmp_path / 'peer.key'
+    target.write_bytes(b'old')
+    alias = tmp_path / 'alias'
+    os.link(target, alias)
+    old_ino = target.stat().st_ino
+    tls._write_secret(target, b'new')
+    assert alias.read_bytes() == b'old'
+    assert target.read_bytes() == b'new'
+    assert target.stat().st_ino != old_ino
+    assert target.stat().st_nlink == 1
+
+
+@pytest.mark.parametrize('failing', ['replace', 'write'])
+def test_atomic_write_failure_leaves_no_tmp_and_keeps_existing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    target = tmp_path / 'peer.key'
+    target.write_bytes(b'old')
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError('injected')
+
+    monkeypatch.setattr(os, failing, boom)
+    with pytest.raises(OSError, match='injected'):
+        tls._write_secret(target, b'new')
+    monkeypatch.undo()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['peer.key']
+    assert target.read_bytes() == b'old'
+
+
+# -- NB2: a symlinked parent directory is followed ------------------------------
+
+
+def test_atomic_write_follows_symlinked_parent_directory(tmp_path: Path) -> None:
+    real = tmp_path / 'real'
+    real.mkdir()
+    link = tmp_path / 'link'
+    link.symlink_to(real)
+    tls._write_secret(link / 'peer.key', b'KEY')
+    assert (real / 'peer.key').read_bytes() == b'KEY'
+
+
+# -- NB4: install checks both destinations before writing either ------------------
+
+
+@pytest.mark.parametrize('linked', ['peer.crt', 'ca.crt'])
+def test_install_symlinked_destination_leaves_other_untouched(xdg: Path, tmp_path: Path, linked: str) -> None:
+    tls.create_ca()
+    _key, csr_pem = tls.generate_key_and_csr(['10.0.0.5'])
+    cert_pem = tls.sign_csr(csr_pem)
+    ca_pem = tls.ca_cert_path().read_bytes()
+    tls.install(cert_pem, ca_pem, force=True)  # populate a good store
+    peer, ca = tls.peer_cert_path(), tls.ca_cert_path()
+    other = ca if linked == 'peer.crt' else peer
+    before = (other.read_bytes(), other.stat().st_ino)
+    _key2, csr2 = tls.generate_key_and_csr(['10.0.0.5'])  # new key; re-sign so the pair still matches
+    new_cert = tls.sign_csr(csr2)
+    victim = tmp_path / 'victim.pem'
+    victim.write_bytes(ca_pem)  # a valid CA PEM so ca.crt -> victim still parses
+    target = peer if linked == 'peer.crt' else ca
+    target.unlink()
+    target.symlink_to(victim)
+    with pytest.raises(ValueError, match='symlink'):
+        tls.install(new_cert, ca_pem, force=True)
+    assert (other.read_bytes(), other.stat().st_ino) == before
+    assert victim.read_bytes() == ca_pem
+
+
+def test_atomic_write_does_not_follow_a_stale_tmp_symlink(tmp_path: Path) -> None:
+    victim = tmp_path / 'victim.txt'
+    victim.write_text('precious')
+    target = tmp_path / 'peer.key'
+    (tmp_path / f'.peer.key.{os.getpid()}.tmp').symlink_to(victim)  # planted where our tmp would go
+    tls._write_secret(target, b'KEY')
+    assert victim.read_text() == 'precious'
+    assert target.read_bytes() == b'KEY'
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['peer.key', 'victim.txt']
+
+
+def test_atomic_write_public_file_is_0644_even_under_strict_umask(tmp_path: Path, restore_umask: None) -> None:
+    os.umask(0o077)  # create-time mode narrows to 0600; fchmod must widen it back
+    target = tmp_path / 'peer.crt'
+    tls._write_public(target, b'CERT')
+    assert _mode(target) == 0o644

@@ -336,9 +336,11 @@ def check_embedded_router(
 
         import zenoh as _zenoh
 
+        from .core.transport import build_connect_endpoints_json
+
         tmp_cfg = _zenoh.Config()
         tmp_cfg.insert_json5('mode', '"peer"')
-        tmp_cfg.insert_json5('connect/endpoints', f'["{raw}"]')
+        tmp_cfg.insert_json5('connect/endpoints', build_connect_endpoints_json(raw))
         tmp_cfg.insert_json5('scouting/multicast/enabled', 'false')
         tmp_session = _zenoh.open(tmp_cfg)
         time.sleep(0.3)
@@ -1255,13 +1257,15 @@ _UNKNOWN_FAMILIES = ('', 'unknown')
 def _default_identity_config_paths() -> list[Path]:
     """Return the MCP client config files this check inspects.
 
-    Claude Code keeps its MCP registrations in ``~/.claude.json``; Codex CLI
-    uses ``~/.codex/config.toml`` (path shared with :mod:`.mcp_install` so the
-    two never drift). Both are read-only inputs here.
+    Claude Code keeps its MCP registrations in ``.claude.json`` under
+    ``CLAUDE_CONFIG_DIR`` (``$HOME`` when unset); Codex CLI uses
+    ``~/.codex/config.toml``. Both paths come from :mod:`.mcp_install` so the
+    installer and this check never drift. Both are read-only inputs here.
     """
+    from .mcp_install import _claude_config_path  # noqa: PLC0415
     from .mcp_install import _default_codex_config_path  # noqa: PLC0415
 
-    return [Path.home() / '.claude.json', _default_codex_config_path()]
+    return [_claude_config_path(), _default_codex_config_path()]
 
 
 def _collect_legacy_env_keys(data: Any) -> list[str]:
@@ -1442,14 +1446,16 @@ def check_identity(
 
     legacy_hits: list[dict[str, Any]] = []
     inspected: list[str] = []
+    unreadable: list[str] = []
     for path in paths:
         if not path.is_file():
             continue
         data = _load_config_mapping(path)
         if data is None:
-            # Unparseable config: recorded as inspected-but-skipped rather
-            # than treated as clean, so the summary can't claim coverage it
-            # doesn't have.
+            # Unreadable / unparseable config: not counted as inspected, and
+            # surfaced as a WARN below so the check never reports a clean
+            # bill of health for a file it could not read.
+            unreadable.append(str(path))
             continue
         inspected.append(str(path))
         keys = _collect_legacy_env_keys(data)
@@ -1476,6 +1482,7 @@ def check_identity(
         'legacy_identity_keys': list(_LEGACY_IDENTITY_ENV_KEYS),
         'legacy_hits': legacy_hits,
         'inspected_configs': inspected,
+        'unreadable_configs': unreadable,
         'sampled_observations': sampled,
         'unknown_ratio': None if unknown_ratio is None else round(unknown_ratio, 3),
         'unknown_threshold': _UNKNOWN_DOMINANCE_RATIO,
@@ -1492,6 +1499,15 @@ def check_identity(
                 f'{" / ".join(_IDENTITY_ENV_KEYS)}, or re-register with '
                 '`kioku-mesh mcp install`, then restart the MCP client.'
             ),
+            details=details,
+        )
+
+    if unreadable:
+        return CheckResult(
+            name='identity',
+            status=CheckStatus.WARN,
+            summary=f'could not read MCP client config, identity not verified: {", ".join(unreadable)}',
+            hint='Fix the file permissions or JSON/TOML syntax (or re-run `kioku-mesh mcp install`), then re-run.',
             details=details,
         )
 
@@ -1558,8 +1574,22 @@ def run_all_checks() -> list[CheckResult]:
     failures first). JSON consumers should look at the per-check ``name``
     rather than relying on index.
     """
-    checks: list[Callable[[], CheckResult]] = [globals()[name] for name in _CHECK_ORDER]
-    return [check() for check in checks]
+    results: list[CheckResult] = []
+    for name in _CHECK_ORDER:
+        try:
+            results.append(globals()[name]())
+        except Exception as exc:  # noqa: BLE001 - one broken check must not hide the rest
+            log.debug('doctor: %s raised', name, exc_info=True)
+            results.append(
+                CheckResult(
+                    name=name.removeprefix('check_'),
+                    status=CheckStatus.FAIL,
+                    summary=f'check crashed: {type(exc).__name__}: {exc}',
+                    hint='This is a doctor bug or an unexpected host state; re-run with debug logging and report it.',
+                    details={'exception': type(exc).__name__},
+                )
+            )
+    return results
 
 
 def to_json(results: list[CheckResult]) -> str:

@@ -341,8 +341,9 @@ def execute_bulk_purge(
         # by a tomb-side transport hiccup. The Zenoh ``delete`` is a no-op
         # when the tomb slot is absent (bench-obs case), so always safe.
         if obs_deleted:
-            tomb_key = mirror_to_tomb_key(obs_key)
+            tomb_key = obs_key
             try:
+                tomb_key = mirror_to_tomb_key(obs_key)
                 session.delete(tomb_key)
                 tombs_purged += 1
             except Exception as e:  # noqa: BLE001 — best-effort tomb cleanup
