@@ -21,6 +21,7 @@ the ``zenoh-backend-rocksdb`` plugin being installed on the test host.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import time
 
 import pytest
@@ -227,6 +229,37 @@ def _wait_for_router(port: int, timeout: float = 10.0) -> None:
     raise RuntimeError(f'zenohd on port {port} not ready within {timeout:.1f}s: {last_exc}')
 
 
+_PR_SET_PDEATHSIG = 1
+_SIGKILL = 9
+
+
+def _pdeathsig_preexec() -> Callable[[], None] | None:
+    """Return a ``preexec_fn`` that makes the child die with its parent (Linux only).
+
+    Without this, a SIGKILLed / timed-out pytest never runs fixture teardown and
+    leaves zenohd orphaned (#387). ``PR_SET_PDEATHSIG`` fires when the *thread*
+    that forked the child exits, so zenohd must only be started from the main
+    thread (all fixtures here do; they run on pytest's main thread).
+    """
+    if not sys.platform.startswith('linux'):
+        return None
+    import ctypes
+
+    parent = os.getpid()
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def _set() -> None:
+        # Runs in the forked child, before exec. Keep it minimal.
+        if libc.prctl(_PR_SET_PDEATHSIG, _SIGKILL) != 0:
+            os._exit(1)
+        # The parent may have died between fork and prctl; then we were
+        # re-parented and the signal will never come.
+        if os.getppid() != parent:
+            os._exit(1)
+
+    return _set
+
+
 @dataclass
 class _RouterHandle:
     port: int
@@ -254,6 +287,7 @@ class _RouterHandle:
             stdout=logf,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            preexec_fn=_pdeathsig_preexec(),  # noqa: PLW1509 — main-thread only, see helper
         )
         _wait_for_router(self.port)
 
