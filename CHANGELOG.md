@@ -14,6 +14,8 @@ ADR-0030.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-08
+
 ### Fixed
 
 - transport / identity / config の入力の扱い 3 件を直した (Closes #362)。`ZENOH_CONNECT` を JSON5 に文字列で埋め込んでいたため、`"` を含む値で endpoint が増えていたのを、`json.dumps` で配列を組み立てる共通ヘルパー `build_connect_endpoints_json` に替え、transport と `doctor` の 2 箇所で使う。カンマ区切りは複数 endpoint として扱い、空文字は未設定とみなして既定の `tcp/localhost:7447` に戻す (B-B15)。空の `pc_id` ファイルのエラーに、ファイルのパスと `rm <path>` による再生成の手順を載せた (B-B17)。PyYAML を必須依存にし、設定を別の値として読んでいた簡易パーサのフォールバックを外した (B-B19)。
@@ -21,10 +23,9 @@ ADR-0030.
 - keyspace: `mirror_to_tomb_key` / `mirror_to_obs_key` が scope_id `obs` / `tomb` のとき誤った key を返す問題を、marker の位置で置換して直した (A-B25)。`validate_scope_slug` が末尾の改行を許していたのを `fullmatch` にして拒否する (A-B27, Closes #353)。
 - doctor: チェックが 1 つ例外を出すと全体がトレースバックで終わる問題を直し、そのチェックを FAIL として報告して残りを続けるようにした (B-B32, Closes #357)。`check_identity` が `CLAUDE_CONFIG_DIR` を無視して `~/.claude.json` を見ていた問題を、installer と同じ解決関数で直し、読めない / 壊れた config は PASS でなく WARN にした (B-B33, Closes #357)。
 - hooks: `scripts/hooks/session-start.sh` が配布されていない `mesh-mem` コマンドを呼んで exit 127 で終わる問題を、現行の `kioku-mesh` に直した (B-B34, Closes #358)。
-- messaging (PR #380 review): `created_at` の無いメッセージは、`expires_at` があれば受理して期限判定する (受信時刻で `created_at` を補う)。`expires_at` も無い場合は従来どおり `from_json` で拒否する。拒否一律だと期限切れの `created_at` 無しメッセージが purge で「不正」として残り続けるため (B-B25 の回帰、B1)。tmux adapter の種別だけの allowlist 項目 (`user`) が一致する id を 1 セグメントに絞り、`user/../x`・`user//`・`user/a/b`・`user/bob/` には一致しないようにした (N1)。promote が補う subject から C0/C1 制御文字 (ANSI エスケープの ESC を含む) と DEL を除いた (N3)。
-- messaging の挙動変更 (許可の拡大, N2): 種別だけの `scope_allowlist` 項目の照合を `<種別>/<id>` にも広げたため、`scope_allowlist=['team']` のように明示設定していた場合も `team/<id>` に一致するようになった。
-
-- messaging: subject の無いメッセージの promote が ToolError になる問題を、本文の先頭行 (無ければ `msg:<id 先頭>`) から subject を補って直した (B-B06, Refs #355)。`purge_expired` が ttl_sec だけのメッセージを期限切れにしない問題を、`messages.ttl_sec` 列を足して `created_at + ttl_sec` で判定して直した (旧行は ttl_sec が NULL のまま、従来どおり expires_at だけで判定) (B-B24)。`created_at` の無いメッセージは受信時刻で埋めず `from_json` で拒否する (B-B25)。tmux adapter の既定 `scope_allowlist=['user']` が `user/<id>` に一致しない問題を、種別だけの項目が `<種別>/<id>` に一致するようにして直した (B-B26, Closes #361)。
+- messaging: `created_at` の無いメッセージは、`expires_at` があれば受理して期限判定する (受信時刻で `created_at` を補う)。`expires_at` も無い場合は従来どおり `from_json` で拒否する。拒否一律だと期限切れの `created_at` 無しメッセージが purge で「不正」として残り続けるため (B-B25 の回帰)。tmux adapter の種別だけの allowlist 項目 (`user`) が一致する id を 1 セグメントに絞り、`user/../x`・`user//`・`user/a/b`・`user/bob/` には一致しないようにした。promote が補う subject から C0/C1 制御文字 (ANSI エスケープの ESC を含む) と DEL を除いた。
+- messaging の挙動変更 (許可の拡大): 種別だけの `scope_allowlist` 項目の照合を `<種別>/<id>` にも広げたため、`scope_allowlist=['team']` のように明示設定していた場合も `team/<id>` に一致するようになった。
+- messaging: subject の無いメッセージの promote が ToolError になる問題を、本文の先頭行 (無ければ `msg:<id 先頭>`) から subject を補って直した (B-B06, Refs #355)。`purge_expired` が ttl_sec だけのメッセージを期限切れにしない問題を、`messages.ttl_sec` 列を足して `created_at + ttl_sec` で判定して直した (旧行は ttl_sec が NULL のまま、従来どおり expires_at だけで判定。ttl_sec だけを持つ旧メッセージは期限切れにならない。`messages` テーブルへの列追加は既存 DB を開くときに自動で行う) (B-B24)。`created_at` の無いメッセージは受信時刻で埋めず `from_json` で拒否する (B-B25)。tmux adapter の既定 `scope_allowlist=['user']` が `user/<id>` に一致しない問題を、種別だけの項目が `<種別>/<id>` に一致するようにして直した (B-B26, Closes #361)。
 - zenohd install: バイナリの上書きを同一ディレクトリの tmp + fsync + `os.replace` に変え、実行中の zenohd があっても置換でき、途中失敗で新旧が混ざらないようにした。2 つ目の取得・展開に失敗しても既存ファイルは変わらない (B-B14, #360)
 - zenohd install: アーカイブのディレクトリエントリから 0 バイトファイルを作らず、期待ファイルが無ければ `FileNotFoundError` にする。`release_urls` は `MAJOR.MINOR.PATCH[-suffix]` 以外の version を URL に埋める前に `ValueError` で拒否する (B-B38, #360)
 - mcp install: `claude mcp list` の登録済み判定を行頭一致にし、`foo-kioku:` のような別名を登録済みと誤認しないようにした (B-B35, #360)
